@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from src.config_root import CONFIG_DIR
+from src.config import UPDATE_HISTORY_FILE
 
 
 ROOT = (
@@ -31,6 +32,7 @@ INDEX_FILE = CONFIG_DIR / "post_index.json"
 CREATORS_FILE = CONFIG_DIR / "creators.json"
 DB_FILE = CONFIG_DIR / "viewer.db"
 DOWNLOAD_PATH_FILE = CONFIG_DIR / "download_path.txt"
+CACHE_FILE = CONFIG_DIR / "viewer_index_cache.json"
 MEDIA_EXTENSIONS = {
     ".mp4", ".mov", ".webm", ".mkv", ".avi", ".flv", ".m4v",
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
@@ -49,8 +51,91 @@ class ViewerIndex:
         self.posts: list[dict] = []
         self.media: dict[str, Path] = {}
         self.sequences: dict[tuple[str, str, str, str], list[str]] = {}
+        self._rebuild_lock = threading.Lock()
+        self._refreshing = False
+        self._source_stamp = None
+
+    def load_cache(self) -> int:
+        """Restore metadata only: do not stat or resolve any media paths."""
+        try:
+            data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            if data.get('version') != 1 or data.get('root') != str(_download_root()):
+                return 0
+            posts = data['posts']
+            media = {token: Path(path) for token, path in data['media'].items()}
+            if not isinstance(posts, list) or any(
+                not isinstance(post, dict) or not isinstance(post.get('key'), str)
+                or not isinstance(post.get('published_date'), str)
+                or not isinstance(post.get('media'), list)
+                or any(item['token'] not in media for item in post['media'])
+                for post in posts
+            ):
+                return 0
+            with self.lock:
+                self.posts = posts
+                self.media = media
+            return len(posts)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return 0
+
+    def save_cache(self) -> None:
+        # A failed/interrupted refresh must leave the previous cache intact.
+        try:
+            with self.lock:
+                data = {'version': 1, 'root': str(_download_root()),
+                        'posts': self.posts,
+                        'media': {token: str(path) for token, path in self.media.items()}}
+            temporary = CACHE_FILE.with_suffix('.tmp')
+            temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+            temporary.replace(CACHE_FILE)
+        except OSError:
+            import logging
+            logging.getLogger(__name__).warning('Could not save viewer index cache', exc_info=True)
+
+    @staticmethod
+    def _stamp():
+        # Only inspect small configuration files, never the media tree.
+        result = []
+        for path in (INDEX_FILE, CREATORS_FILE, DOWNLOAD_PATH_FILE):
+            try:
+                stat = path.stat()
+                result.append((stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                result.append(None)
+        return tuple(result)
+
+    def refresh_background(self, force: bool = False) -> bool:
+        stamp = self._stamp()
+        with self.lock:
+            if self._refreshing:
+                return True
+            if not force and stamp == self._source_stamp:
+                return False
+            self._refreshing = True
+
+        def refresh():
+            try:
+                self.rebuild()
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("Background viewer refresh failed")
+            finally:
+                with self.lock:
+                    self._refreshing = False
+
+        threading.Thread(target=refresh, name="viewer-index-refresh", daemon=True).start()
+        return True
 
     def rebuild(self) -> int:
+        with self._rebuild_lock:
+            stamp = self._stamp()
+            total = self._rebuild()
+            with self.lock:
+                self._source_stamp = stamp
+            self.save_cache()
+            return total
+
+    def _rebuild(self) -> int:
         creators, accounts = _account_metadata()
         raw = _read_json(INDEX_FILE)
         posts: list[dict] = []
@@ -218,7 +303,12 @@ def _release_date(paths: list[Path], fallback: str) -> str:
     for path in paths:
         match = re.match(r"^(20\d{2})[-_.](\d{2})[-_.](\d{2})(?:_|\b)", path.name)
         if match:
-            return "-".join(match.groups())
+            candidate = "-".join(match.groups())
+            try:
+                datetime.strptime(candidate, "%Y-%m-%d")
+            except ValueError:
+                continue
+            return candidate
     return fallback
 
 
@@ -242,6 +332,9 @@ def _make_post(platform: str, account_id: str, post_id: str, paths: list[Path],
         "avatar": f"api/avatar/{platform}/{account_id}",
         "group": creators.get(str(creator_id), "") if creator_id else "",
         "post_id": post_id, "date": _release_date(paths, date),
+        # Legacy index dates can be file modification/download timestamps.
+        # Only a release date in the archive naming policy is authoritative.
+        "published_date": _release_date(paths, ""),
         "modified": modified,
         "title": _title(paths, post_id), "media": media,
     }
@@ -320,7 +413,9 @@ def initialize() -> int:
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
     with closing(_connect()):
         pass
-    total = index.rebuild()
+    total = index.load_cache()
+    # Startup never waits for the media disk, even on the first launch.
+    index.refresh_background(force=True)
     _start_deletion_worker()
     return total
 
@@ -394,18 +489,109 @@ def flush_pending_deletions() -> None:
 app = FastAPI(title="Archiver Viewer", version="0.1.0", lifespan=lifespan)
 
 
+def _history_playlist_tokens(run_keys: str) -> set[str] | None:
+    """Resolve selected sync runs to the media files recorded by history."""
+    requested = {value for value in run_keys.split(",") if value}
+    if not requested:
+        return None
+    tokens: set[str] = set()
+    try:
+        history = json.loads(Path(UPDATE_HISTORY_FILE).read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return tokens
+    for run in history if isinstance(history, list) else []:
+        if run.get("run_key") not in requested:
+            continue
+        for user in run.get("users", []):
+            folder = Path(str(user.get("folder") or ""))
+            for name in user.get("files", []):
+                try:
+                    tokens.add(_token(str((folder / str(name)).resolve())))
+                except (OSError, ValueError):
+                    continue
+    return tokens
+
+
+def _daily_posts(day: str):
+    try:
+        if datetime.strptime(day, "%Y-%m-%d").strftime("%Y-%m-%d") != day:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(400, "Date must be YYYY-MM-DD")
+    states = _states()
+    with index.lock:
+        posts = [post for post in index.posts
+                 if post.get('published_date') == day
+                 and states.get(post['key'], {}).get('reaction') != 'dislike']
+    return posts, states
+
+
+@app.get("/api/daily")
+def daily_summary(day: str):
+    index.refresh_background()
+    posts, states = _daily_posts(day)
+    return {"day": day, "total": len(posts),
+            "unseen": sum(not states.get(post['key'], {}).get('viewed') for post in posts)}
+
+
+@app.get("/api/daily/calendar")
+def daily_calendar(month: str, refresh: bool = False):
+    try:
+        if datetime.strptime(month, "%Y-%m").strftime("%Y-%m") != month:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(400, "Month must be YYYY-MM")
+    refreshing = index.refresh_background(force=refresh)
+    states = _states()
+    days = {}
+    with index.lock:
+        for post in index.posts:
+            day = post.get('published_date', '')
+            state = states.get(post['key'], {})
+            if not day.startswith(month + '-') or state.get('reaction') == 'dislike':
+                continue
+            counts = days.setdefault(day, {'total': 0, 'unseen': 0})
+            counts['total'] += 1
+            counts['unseen'] += int(not state.get('viewed'))
+    return {'month': month, 'days': days, 'refreshing': refreshing}
+
+
 @app.get("/api/feed")
 def feed(filter: str = "all", platform: str = "all", account_id: str = "",
          seed: str = "viewer", order: str = "random",
+         runs: str = "", day: str = "",
          offset: int = 0, limit: int = 16):
     limit = min(max(limit, 1), 100)
     offset = max(offset, 0)
     with index.lock:
         posts = list(index.posts)
+        if not posts and getattr(index, '_refreshing', False):
+            return {'items': [], 'total': 0, 'refreshing': True}
     states = _states()
+    if day:
+        posts, states = _daily_posts(day)
+        # Freeze membership per playback session: marking a post viewed must
+        # not shift later pages of Play unseen and skip unseen posts.
+        daily_key = ("daily", day, filter, seed)
+        with index.lock:
+            sequence = index.sequences.get(daily_key)
+            if sequence is None:
+                sequence = [post['key'] for post in posts if filter != 'unseen'
+                            or not states.get(post['key'], {}).get('viewed')]
+                index.sequences[daily_key] = sequence
+        by_key = {post['key']: post for post in posts}
+        selected = sequence[offset:offset + limit]
+        return {"total": len(sequence), "next_offset": min(offset + limit, len(sequence)), "items": [
+            {**by_key[key], "state": states.get(key, {})}
+            for key in selected if key in by_key]}
+    playlist_tokens = _history_playlist_tokens(runs)
     result = []
     for post in posts:
         state = states.get(post["key"], {})
+        if playlist_tokens is not None and not any(
+            media["token"] in playlist_tokens for media in post["media"]
+        ):
+            continue
         if platform != "all" and post["platform"] != platform:
             continue
         if account_id and post["account_id"] != account_id:

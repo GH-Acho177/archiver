@@ -178,6 +178,8 @@ def download_user(
 ) -> dict:
     from xhs_cli.client import XhsClient
     from xhs_cli.cookies import cache_note_context
+    from src.sync_exclusions import excluded_post_ids
+    excluded = excluded_post_ids("xiaohongshu")
 
     cookies = load_netscape_cookies(cookie_file)
     if not cookies.get("a1"):
@@ -215,7 +217,7 @@ def download_user(
                 if stop_check and stop_check():
                     break
                 note_id = str(note.get("note_id") or note.get("id") or "")
-                if not note_id:
+                if not note_id or note_id in excluded:
                     continue
                 token = str(note.get("xsec_token") or "")
                 if token:

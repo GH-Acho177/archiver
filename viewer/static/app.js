@@ -4,6 +4,8 @@ const launchParams = new URLSearchParams(location.search);
 const template = document.querySelector('#postTemplate');
 const gridTemplate = document.querySelector('#gridPostTemplate');
 const stats = document.querySelector('#stats');
+const playlistRuns = launchParams.get('runs') || '';
+const dailyDay = launchParams.get('day') || '';
 let filter = 'all', platform = 'all', offset = 0, total = 0, loading = false, ended = false;
 let feedGeneration = 0;
 let activeCard = null, toastTimer = null, infoIdleTimer = null, selectedAccount = null;
@@ -94,6 +96,7 @@ function createPost(post, position = 0) {
   strip.addEventListener('scroll', () => {
     const page = Math.round(strip.scrollLeft / Math.max(strip.clientWidth, 1));
     if (card.dataset.mediaTarget === undefined) {
+      if (page !== Number(card.dataset.mediaPage)) hidePostInfo(card);
       card.dataset.mediaPage = String(page);
     }
     [...dots.children].forEach((dot, index) => dot.classList.toggle('active', index === page));
@@ -283,6 +286,7 @@ function moveMedia(card, direction) {
   const stored = Number(card.dataset.mediaTarget ?? card.dataset.mediaPage);
   const current = Number.isInteger(stored) ? stored : measured;
   const target = Math.max(0, Math.min(strip.children.length - 1, current + direction));
+  if (target !== current) hidePostInfo(card);
   card.dataset.mediaPage = String(target);
   card.dataset.mediaTarget = String(target);
   strip.scrollTo({left: target * strip.clientWidth, behavior: 'smooth'});
@@ -322,13 +326,19 @@ function updateProgress(card) {
   fill.style.width = `${ratio * Math.max(0, progress.clientWidth - 8)}px`;
 }
 
-function wakePostInfo() {
+function hidePostInfo(card) {
+  if (card === activeCard) clearTimeout(infoIdleTimer);
+  card.classList.add('info-idle');
+}
+
+function wakePostInfo(delay = 1000) {
   if (!activeCard || isGridPage()) return;
-  activeCard.classList.remove('info-idle');
+  const card = activeCard;
+  card.classList.remove('info-idle');
   clearTimeout(infoIdleTimer);
   infoIdleTimer = setTimeout(() => {
-    if (activeCard) activeCard.classList.add('info-idle');
-  }, 1000);
+    card.classList.add('info-idle');
+  }, delay);
 }
 
 function wakePostInfoNearTitle(event) {
@@ -336,7 +346,11 @@ function wakePostInfoNearTitle(event) {
   const rect = activeCard.getBoundingClientRect();
   const hotspotHeight = 120;
   if (event.clientX >= rect.left && event.clientX <= rect.right
-      && event.clientY >= rect.bottom - hotspotHeight && event.clientY <= rect.bottom) {
+      && event.clientY >= rect.top && event.clientY <= rect.bottom
+      && (event.clientY >= rect.bottom - hotspotHeight
+          || event.clientY <= rect.top + 65
+          || event.clientX <= rect.left + 75
+          || event.clientX >= rect.right - 100)) {
     wakePostInfo();
   }
 }
@@ -550,7 +564,12 @@ const observer = new IntersectionObserver(entries => {
   entries.forEach(entry => {
     const card = entry.target;
     if (entry.isIntersecting && entry.intersectionRatio > .65) {
+      const changedPost = activeCard !== card;
       activeCard = card;
+      if (changedPost) {
+        if (Number(card.dataset.mediaPage) === 0) wakePostInfo(2800);
+        else hidePostInfo(card);
+      }
       document.querySelectorAll('video').forEach(video => { if (!card.contains(video)) video.pause(); });
       const video = currentVideo(card);
       if (video) {
@@ -577,14 +596,21 @@ async function loadMore() {
       ? `&account_id=${encodeURIComponent(selectedAccount.id)}` : '';
     const selectedPlatform = selectedAccount ? selectedAccount.platform : platform;
     const libraryPage = Boolean(selectedAccount || collectionPage);
-    const order = libraryPage && accountView !== 'random' ? 'newest' : 'random';
+    const order = dailyDay || playlistRuns || (libraryPage && accountView !== 'random') ? 'newest' : 'random';
     const pageSize = isGridPage() ? 60 : 16;
     const pageStart = offset;
-    const data = await api(`/api/feed?filter=${encodeURIComponent(filter)}&platform=${encodeURIComponent(selectedPlatform)}${accountQuery}&seed=${encodeURIComponent(feedSeed)}&order=${order}&offset=${offset}&limit=${pageSize}`);
+    const playlistQuery = dailyDay ? `&day=${encodeURIComponent(dailyDay)}` : playlistRuns ? `&runs=${encodeURIComponent(playlistRuns)}` : '';
+    const data = await api(`/api/feed?filter=${encodeURIComponent(filter)}&platform=${encodeURIComponent(selectedPlatform)}${accountQuery}${playlistQuery}&seed=${encodeURIComponent(feedSeed)}&order=${order}&offset=${offset}&limit=${pageSize}`);
     // A navigation may have replaced the feed while this request was in
     // flight. Never insert relative to a loader from the previous feed.
     if (generation !== feedGeneration) {
       loader.remove();
+      return;
+    }
+    if (data.refreshing && !data.items.length) {
+      loader.textContent = 'Indexing archive in the background…';
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      setTimeout(() => { if (generation === feedGeneration) loadMore(); }, 0);
       return;
     }
     total = data.total;
@@ -593,7 +619,7 @@ async function loadMore() {
         ? createGridPost(post, pageStart + index) : createPost(post, pageStart + index),
       loader,
     ));
-    offset += data.items.length;
+    offset = data.next_offset ?? offset + data.items.length;
     if (selectedAccount) {
       const filterLabel = filter === 'liked' ? ' liked' : filter === 'saved' ? ' saved' : '';
       document.querySelector('#accountPageMeta').textContent =
@@ -810,6 +836,14 @@ window.addEventListener('message', event => {
 });
 
 refreshStats().catch(() => {});
+if (dailyDay) {
+  filter = launchParams.get('dailyFilter') === 'unseen' ? 'unseen' : 'all';
+  document.querySelector('#browseActions').classList.add('hidden');
+  const heading = document.createElement('div');
+  heading.className = 'account-page-bar';
+  heading.textContent = `Daily list · ${dailyDay} · ${filter === 'unseen' ? 'Unseen' : 'All posts'} · Newest first`;
+  feed.before(heading);
+}
 const requestedFile = launchParams.get('file');
 const requestedAccount = launchParams.get('account');
 if (requestedFile) {

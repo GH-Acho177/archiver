@@ -136,6 +136,8 @@ async def download_user(
     max_tasks: int = 4,
     progress_callback=None,
 ) -> dict:
+    from src.sync_exclusions import excluded_post_ids
+    excluded = excluded_post_ids("douyin")
     from f2.apps.douyin.utils import (
         ClientConfManager, SecUserIdFetcher, format_file_name,
     )
@@ -280,6 +282,7 @@ async def download_user(
                     if not complete
                 ]
 
+            items = [item for item in items if str(item.get("aweme_id")) not in excluded]
             for item in items:
                 if not item.get("nickname"):
                     item["nickname"] = "unknown"

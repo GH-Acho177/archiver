@@ -70,7 +70,7 @@ function AppShell() {
 
   return (
     <div className="flex flex-col h-screen overflow-hidden bg-bg text-text">
-      <TitleBar hideControls={viewerFullscreen} />
+      {!viewerFullscreen && <TitleBar />}
 
       <div className="flex flex-1 min-h-0">
         {/* Sidebar */}

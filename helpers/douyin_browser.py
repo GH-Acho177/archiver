@@ -20,6 +20,9 @@ _PROFILE_LOCK = threading.Lock()
 _SESSION_ACTIVE = False
 _BROWSER_PROCESS: subprocess.Popen | None = None
 _BROWSER_PORT: int | None = None
+_SESSION_ERROR: str | None = None
+# CDP is always loopback traffic, regardless of system/VPN proxy settings.
+_LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _LAST_ENUMERATION_END = 0.0
 _ACCOUNT_COOLDOWN_SECONDS = 2.0
 _SCROLL_INTERVAL_SECONDS = 1.5
@@ -27,8 +30,9 @@ _SCROLL_INTERVAL_SECONDS = 1.5
 
 def begin_browser_session() -> None:
     """Keep one Edge instance alive for all accounts in the current sync."""
-    global _SESSION_ACTIVE
+    global _SESSION_ACTIVE, _SESSION_ERROR
     _SESSION_ACTIVE = True
+    _SESSION_ERROR = None
 
 
 async def _close_browser(port: int | None, process: subprocess.Popen | None) -> None:
@@ -51,6 +55,11 @@ async def _close_browser(port: int | None, process: subprocess.Popen | None) -> 
             await asyncio.to_thread(process.wait, 5)
         except subprocess.TimeoutExpired:
             process.terminate()
+            try:
+                await asyncio.to_thread(process.wait, 5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                await asyncio.to_thread(process.wait, 5)
 
 
 def end_browser_session() -> None:
@@ -94,7 +103,7 @@ def _free_port() -> int:
 
 async def _json_url(url: str, timeout: float = 15.0):
     def read():
-        with urllib.request.urlopen(url, timeout=2) as response:
+        with _LOCAL_HTTP.open(url, timeout=2) as response:
             return json.load(response)
     deadline = asyncio.get_running_loop().time() + timeout
     while True:
@@ -114,7 +123,7 @@ async def _new_page(port: int, url: str) -> dict:
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/json/new?{encoded}", method="PUT"
         )
-        with urllib.request.urlopen(request, timeout=5) as response:
+        with _LOCAL_HTTP.open(request, timeout=5) as response:
             return json.load(response)
 
     target = await asyncio.to_thread(create)
@@ -127,7 +136,7 @@ async def _close_page(port: int, target_id: str) -> None:
     if not target_id:
         return
     def close():
-        with urllib.request.urlopen(
+        with _LOCAL_HTTP.open(
             f"http://127.0.0.1:{port}/json/close/{target_id}", timeout=2
         ) as response:
             response.read()
@@ -213,7 +222,30 @@ def _browser_cookies(cookie_header: str) -> list[dict]:
     return cookies
 
 
-async def fetch_user_posts(
+async def fetch_user_posts(sec_user_id: str, stop_check=None, **options):
+    """Serialize profile access and always release it, including cancellation."""
+    while not _PROFILE_LOCK.acquire(blocking=False):
+        if stop_check and stop_check():
+            return
+        await asyncio.sleep(0.25)
+    pages = None
+    try:
+        if stop_check and stop_check():
+            return
+        if _SESSION_ACTIVE and _SESSION_ERROR:
+            raise RuntimeError(_SESSION_ERROR)
+        pages = _fetch_user_posts_locked(sec_user_id, stop_check=stop_check, **options)
+        async for page in pages:
+            yield page
+    finally:
+        try:
+            if pages is not None:
+                await pages.aclose()
+        finally:
+            _PROFILE_LOCK.release()
+
+
+async def _fetch_user_posts_locked(
     sec_user_id: str,
     stop_check=None,
     progress_callback=None,
@@ -226,20 +258,13 @@ async def fetch_user_posts(
     timeout_seconds: float = 120.0,
 ):
     """Yield pages captured from the authenticated Douyin web application."""
-    global _BROWSER_PROCESS, _BROWSER_PORT, _LAST_ENUMERATION_END
-    # Chromium does not allow two processes to use one profile. Sync may run
-    # several account workers, so browser-backed Douyin enumeration is queued.
-    while not _PROFILE_LOCK.acquire(blocking=False):
-        if stop_check and stop_check():
-            return
-        await asyncio.sleep(0.25)
+    global _BROWSER_PROCESS, _BROWSER_PORT, _LAST_ENUMERATION_END, _SESSION_ERROR
     # A fresh profile navigation immediately after the preceding account is a
     # common trigger for Douyin's in-page "service exception" response.
     account_cooldown = 8.0 if full_scan else _ACCOUNT_COOLDOWN_SECONDS
     cooldown = account_cooldown - (time.monotonic() - _LAST_ENUMERATION_END)
     while cooldown > 0:
         if stop_check and stop_check():
-            _PROFILE_LOCK.release()
             return
         await asyncio.sleep(min(0.25, cooldown))
         cooldown = account_cooldown - (
@@ -251,7 +276,9 @@ async def fetch_user_posts(
     shared = _SESSION_ACTIVE
     process = _BROWSER_PROCESS if shared else None
     port = _BROWSER_PORT if shared else None
-    browser_started = not process or process.poll() is not None or not port
+    # Probe an existing session even if the launcher process exited. Edge can
+    # hand off to an existing profile process; relaunching opens another window.
+    browser_started = not port
     if browser_started:
         port = _free_port()
         command = [
@@ -272,7 +299,8 @@ async def fetch_user_posts(
         try:
             process = subprocess.Popen(command)
         except OSError as exc:
-            _PROFILE_LOCK.release()
+            if shared:
+                _SESSION_ERROR = "Douyin browser startup failed; retry sync after closing its Edge windows."
             raise RuntimeError(f"Could not start Edge: {exc}") from exc
         if shared:
             _BROWSER_PROCESS, _BROWSER_PORT = process, port
@@ -281,6 +309,7 @@ async def fetch_user_posts(
     target_id = ""
     completed = False
     seen: set[str] = set()
+    control_ready = False
     try:
         await _json_url(f"http://127.0.0.1:{port}/json/list")
         # Also clean stale profile tabs when reconnecting to an Edge process
@@ -300,6 +329,7 @@ async def fetch_user_posts(
         await cdp.call("Network.enable", {"maxTotalBufferSize": 100_000_000})
         await cdp.call("Network.setCacheDisabled", {"cacheDisabled": True})
         await cdp.call("Page.enable")
+        control_ready = True
         browser_cookies = _browser_cookies(cookie_header)
         if browser_cookies:
             await cdp.call("Network.setCookies", {"cookies": browser_cookies})
@@ -547,6 +577,17 @@ async def fetch_user_posts(
                 "Douyin returned no post list in Edge. Open the Archiver Edge "
                 "profile, complete any verification, and try again."
             )
+    except Exception:
+        if not control_ready:
+            if shared:
+                _SESSION_ERROR = (
+                    "Douyin browser control connection failed. Further browser launches "
+                    "are disabled for this sync; close its Edge windows and retry sync."
+                )
+                _BROWSER_PROCESS = None
+                _BROWSER_PORT = None
+            await _close_browser(port, process)
+        raise
     finally:
         if completion_callback:
             try:
@@ -560,4 +601,3 @@ async def fetch_user_posts(
         if not shared:
             await _close_browser(port, process)
         _LAST_ENUMERATION_END = time.monotonic()
-        _PROFILE_LOCK.release()

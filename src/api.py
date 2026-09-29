@@ -617,6 +617,8 @@ def _seed_bilibili_archive_from_disk(folder: Path, archive: Path) -> int:
         for match in [_BVID_RE.search(file.name)]
         if match
     }
+    from src.sync_exclusions import excluded_post_ids
+    ids.update(excluded_post_ids("bilibili"))
     archive.parent.mkdir(parents=True, exist_ok=True)
     archive.write_text(
         "".join(f"bilibili {post_id}\n" for post_id in sorted(ids)),
@@ -2467,6 +2469,15 @@ class AppState:
                 )
                 cmd = [_GALLERY_DL, "-D", str(watch_dir)]
                 cmd += ["--download-archive", arc]
+                from src.sync_exclusions import excluded_post_ids
+                excluded = sorted(excluded_post_ids("x"))
+                if excluded:
+                    # Keep large exclusion lists out of Windows' command-line limit.
+                    exclusion_config = Path(arc).with_suffix(".exclusions.json")
+                    exclusion_config.write_text(json.dumps({"extractor": {"twitter": {
+                        "filter": f"str(tweet_id) not in {excluded!r}"
+                    }}}), encoding="utf-8")
+                    cmd += ["--config", str(exclusion_config)]
                 if from_date:
                     cmd += ["-o", f"extractor.date-min={from_date}T00:00:00"]
                 if cookies and Path(cookies).exists():
@@ -3629,6 +3640,9 @@ def _missing_posts_worker(
     post_ids: list[str],
     target: Path,
 ) -> None:
+    from src.sync_exclusions import excluded_post_ids
+    excluded = excluded_post_ids(platform)
+    post_ids = [post_id for post_id in post_ids if post_id not in excluded]
     key = f"missing:{platform}:{account_id}"
     total = len(post_ids)
     state.progress_update(
@@ -4965,9 +4979,12 @@ def _download_missing_after_check(platform: str, account_id: str) -> None:
     """Automatically download remote-only posts found by a successful check."""
     index = _load_post_index()
     account = index.get(platform, {}).get(account_id, {})
+    from src.sync_exclusions import excluded_post_ids
+    excluded = excluded_post_ids(platform)
     missing_ids = [
         post_id for post_id, meta in account.items()
         if not post_id.startswith("_") and meta.get("status") == "missing"
+        and post_id not in excluded
     ]
     if not missing_ids:
         return

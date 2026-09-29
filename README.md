@@ -20,6 +20,7 @@ Archiver is a Windows desktop application for continuously backing up creator me
 - Provides per-account progress cards, scoped logs, summaries, retry controls, and history.
 - Supports remote status, sync control, account management, and URL submission through Telegram.
 - Includes a local TikTok-style Viewer with Home, Liked, Saved, Deleted, and account grids.
+- Provides a publication-date calendar with daily post totals, unseen counts, and playback.
 
 ## Main workflow
 
@@ -27,7 +28,7 @@ The desktop application has four destinations:
 
 | Page | Purpose |
 |---|---|
-| **Sync** | Start or stop synchronization, choose Update or Full mode, run maintenance, download a URL, inspect progress, retry failed accounts, and review logs/history. |
+| **Sync** | Start or stop synchronization, choose Update or Full mode, run maintenance, download a URL, inspect progress, retry failed accounts, review logs/history, and open the Daily list calendar. |
 | **Browse** | Review the local archive, react to posts, browse collections, and open account grids. |
 | **Account** | Add, search, group, move, inspect, verify, rename, or remove tracked accounts. |
 | **Setting** | Configure download location, workers, pacing, scheduling, cookies, Viewer playback, language, theme, Telegram, and databases. |
@@ -66,6 +67,19 @@ Viewer features include:
 - Newest-first and random account playback.
 - Likes, saves, view history, last-seen weighting, and keyboard controls.
 - Shared theme, default volume, and loop settings.
+- Controls remain visible in normal and maximized windows. In fullscreen they auto-hide; only the first media in a post briefly shows controls automatically.
+- Hover over the top-left corner of fullscreen account view to reveal **Back**. From playback it returns to the account grid; from the grid it returns to the previous page.
+- Startup restores a saved metadata index and scans the archive in the background instead of waiting for the media disk. The first launch builds the cache while the viewer shows an indexing message.
+
+### Daily list and sync playlists
+
+Open **Sync → Daily list** to browse a monthly calendar. Large numbers are calendar dates; smaller labels show the total posts and the number still unseen. Select a day, then choose **Play all** or **Play unseen**. Today, Yesterday, and month navigation are available.
+
+Daily lists use the publication date recorded in archive filenames, **not the download date**. Posts without a known publication date remain available in Browse but are not assigned to a calendar day. Multi-file posts count once, and posts marked for deletion are excluded.
+
+Calendar requests use the cached index. Changes to archive metadata trigger a background refresh; **Refresh** also requests a background scan. Existing counts remain visible while it runs. Unseen playback keeps a stable session sequence so marking a post viewed does not skip later posts.
+
+For a download-based playlist instead, select one or more runs in **Sync → History** and play their downloaded posts.
 
 Useful shortcuts:
 
@@ -85,7 +99,7 @@ Useful shortcuts:
 
 Marking a post for deletion schedules every media file belonging to that post for deletion after five minutes. Removing the mark during that window cancels the job. The queue is durable across restarts, and choosing **Quit** from the tray completes all pending jobs immediately. Closing the window with `X` only sends Archiver to the tray.
 
-Deleted posts remain as non-playable records in the **Deleted** collection. The Viewer database is stored at `config/viewer.db`.
+Deleted posts remain as non-playable records in the **Deleted** collection and are excluded from future account sync downloads. The Viewer database is stored in the active profile's `viewer.db` (by default `config/viewer.db`).
 
 ## Installation
 
@@ -105,6 +119,8 @@ Export Netscape-format `cookies.txt` files from a browser session already logged
 Import each file from **Setting → Cookies**. Cookies and browser profiles are local runtime data and are excluded from Git.
 
 Douyin account enumeration uses a dedicated Edge profile when required by the platform. Do not use that profile for ordinary browsing; Archiver manages it during scans.
+
+If Archiver cannot establish browser control, it stops further browser launches for that sync instead of repeatedly opening blank windows. Close the dedicated Edge windows and retry the sync after resolving any verification or browser-startup issue.
 
 ## Adding accounts
 
@@ -245,6 +261,8 @@ packaging/
 ## Local data and safety
 
 Archiver writes user state beneath `config/`, downloads beneath the configured archive path, and logs beneath `logs/`. These locations are ignored by Git.
+
+If you selected a different profile directory, Archiver continues using that directory. The disposable `viewer_index_cache.json` is stored alongside the profile's database; it accelerates startup and does not replace the database. Updates should preserve the existing profile and download paths. Runtime caches, databases, and credentials must not be committed.
 
 - File deletion is restricted to resolved paths inside the configured archive root.
 - Destructive account and database actions require explicit confirmation.

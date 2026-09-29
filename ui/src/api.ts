@@ -185,6 +185,10 @@ export const browseFolder = () =>
   request<{ path: string | null }>("/api/browse/folder", { method: "POST" });
 
 // History
+export const getDailyCalendar = (month: string, refresh = false) =>
+  request<{ month: string; days: Record<string, { total: number; unseen: number }>; refreshing: boolean }>(`/viewer/api/daily/calendar?month=${encodeURIComponent(month)}&refresh=${refresh}`);
+export const getDailyList = (day: string) =>
+  request<{ day: string; total: number; unseen: number }>(`/viewer/api/daily?day=${encodeURIComponent(day)}`);
 export const getHistory = (limit = 100) =>
   request<HistoryEntry[]>(`/api/history?limit=${limit}`);
 

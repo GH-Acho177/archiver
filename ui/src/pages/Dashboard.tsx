@@ -3,6 +3,7 @@ import { getStatus, getLogs, startSync, stopSync, startMaintenance, downloadUrl,
 import { PlatformChip } from "../components/PlatformChip";
 import { ContextMenu } from "../components/ContextMenu";
 import { useLang } from "../i18n";
+import DailyList from './DailyList';
 
 function DownloadModal({ onClose }: { onClose: () => void }) {
   const { t } = useLang();
@@ -394,7 +395,11 @@ function UserRow({ user }: { user: HistoryUser }) {
   );
 }
 
-function RunCard({ entry }: { entry: HistoryEntry }) {
+function RunCard({ entry, selected, onSelect }: {
+  entry: HistoryEntry;
+  selected: boolean;
+  onSelect: (selected: boolean) => void;
+}) {
   const { t } = useLang();
   const [open, setOpen] = useState(true);
   const total = entry.users.reduce((s, u) => s + u.count, 0);
@@ -404,6 +409,14 @@ function RunCard({ entry }: { entry: HistoryEntry }) {
         onClick={() => setOpen(v => !v)}
         className="w-full flex items-center gap-3 px-4 py-3 bg-panel hover:bg-hover transition-colors text-left"
       >
+        <input
+          type="checkbox"
+          checked={selected}
+          aria-label={`Select sync from ${entry.date} ${entry.time}`}
+          onClick={event => event.stopPropagation()}
+          onChange={event => onSelect(event.target.checked)}
+          className="h-4 w-4 shrink-0 accent-accent"
+        />
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-semibold text-text">{entry.date}</span>
@@ -451,8 +464,9 @@ export default function Dashboard({ active }: { active: boolean }) {
   const [autoSync, setAutoSync] = useState(false);
   const [showSyncModal, setShowSyncModal]   = useState(false);
   const [showMaintenanceModal, setShowMaintenanceModal] = useState(false);
-  const [activeTab, setActiveTab]           = useState<"log" | "history">("log");
+  const [activeTab, setActiveTab]           = useState<"log" | "history" | "daily">("log");
   const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
+  const [selectedHistoryRuns, setSelectedHistoryRuns] = useState<Set<string>>(new Set());
   const [historyLoading, setHistoryLoading] = useState(false);
   const [countdown, setCountdown]           = useState("");
   const [showCompletedProgress, setShowCompletedProgress] = useState(false);
@@ -792,7 +806,7 @@ export default function Dashboard({ active }: { active: boolean }) {
 
       {/* ── Tab bar ──────────────────────────────────────── */}
       <div className="flex items-center border-b border-border shrink-0">
-        {(["log", "history"] as const).map(tab => (
+        {(["log", "history", "daily"] as const).map(tab => (
           <button
             key={tab}
             onClick={() => setActiveTab(tab)}
@@ -802,7 +816,7 @@ export default function Dashboard({ active }: { active: boolean }) {
                 : "border-transparent text-dim hover:text-text"
             }`}
           >
-            {tab === "log" ? t("dash.tab_log") : t("dash.tab_history")}
+            {tab === "daily" ? t("daily.title") : tab === "log" ? t("dash.tab_log") : t("dash.tab_history")}
           </button>
         ))}
         {activeTab === "log" && (
@@ -873,12 +887,23 @@ export default function Dashboard({ active }: { active: boolean }) {
           </div>
         )}
         {activeTab === "history" && (
-          <button
-            onClick={loadHistory}
-            className="ml-auto px-4 py-2 text-sm text-dim hover:text-text transition-colors"
-          >
-            {t("refresh")}
-          </button>
+          <div className="ml-auto flex items-center gap-2 pr-2">
+            <button
+              disabled={selectedHistoryRuns.size === 0}
+              onClick={() => window.dispatchEvent(new CustomEvent("archiver:open-viewer", {
+                detail: `history:${[...selectedHistoryRuns].join(",")}`,
+              }))}
+              className="rounded bg-accent px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {t("dash.view_latest").replace("{count}", String(selectedHistoryRuns.size))}
+            </button>
+            <button
+              onClick={loadHistory}
+              className="px-3 py-2 text-sm text-dim hover:text-text transition-colors"
+            >
+              {t("refresh")}
+            </button>
+          </div>
         )}
       </div>
 
@@ -1054,6 +1079,7 @@ export default function Dashboard({ active }: { active: boolean }) {
       )}
 
       {/* ── History panel ────────────────────────────────── */}
+      {activeTab === 'daily' && <DailyList active={active} running={status.running} />}
       {activeTab === "history" && (
         <div className="flex-1 overflow-y-auto px-4 py-4">
           {historyLoading ? (
@@ -1063,7 +1089,18 @@ export default function Dashboard({ active }: { active: boolean }) {
           ) : (
             historyEntries
               .filter(e => e.users.reduce((s, u) => s + u.count, 0) > 0)
-              .map(e => <RunCard key={e.run_key} entry={e} />)
+              .map(e => (
+                <RunCard
+                  key={e.run_key}
+                  entry={e}
+                  selected={selectedHistoryRuns.has(e.run_key)}
+                  onSelect={selected => setSelectedHistoryRuns(current => {
+                    const next = new Set(current);
+                    if (selected) next.add(e.run_key); else next.delete(e.run_key);
+                    return next;
+                  })}
+                />
+              ))
           )}
         </div>
       )}

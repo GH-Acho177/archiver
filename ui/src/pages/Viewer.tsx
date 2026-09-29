@@ -19,6 +19,12 @@ export default function Viewer({
     const base = ((window as unknown as Record<string, unknown>).__apiBase as string) || window.location.origin;
     const params = new URLSearchParams({ embedded: "1", ui: "11", seed: feedSession });
     if (target.startsWith("file:")) params.set("file", target.slice(5));
+    else if (target.startsWith("history:")) params.set("runs", target.slice(8));
+    else if (target.startsWith("daily:")) {
+      const [, day, dailyFilter] = target.split(":");
+      params.set("day", day);
+      params.set("dailyFilter", dailyFilter);
+    }
     else if (target) params.set("account", target);
     return `${base}/viewer/?${params}`;
   }, [target, feedSession]);

@@ -87,16 +87,42 @@ kbd { min-width: 20px; padding: 1px 5px; border: 1px solid rgb(var(--border)); b
 .action-button:hover span { scale: 1.07; background: rgb(var(--hover)); }.action-button.active span { color: white; border-color: rgb(var(--accent)); background: rgb(var(--accent)); }
 .action-button[data-action="dislike"].active span { background: #b45b5b; border-color: #b45b5b; }
 .post-info { position: absolute; left: max(52px, calc(50% - 300px)); right: 130px; bottom: 34px; color: white; text-shadow: 0 1px 4px rgb(0 0 0 / .9); pointer-events: none; opacity: 1; translate: 0 0; transition: opacity 240ms ease, translate 240ms ease; }
-.post-card.info-idle .post-info { opacity: 0; translate: 0 8px; }
-.post-card.info-idle .video-progress { opacity: 0; translate: 0 6px; pointer-events: none; }
+/* Idle controls are hidden only in fullscreen, never in a normal window. */
+html.native-fullscreen .post-card.info-idle .post-info { opacity: 0; translate: 0 8px; }
+html.native-fullscreen .post-card.info-idle .video-progress { opacity: 0; translate: 0 6px; pointer-events: none; }
+html.native-fullscreen .post-card.info-idle .post-actions,
+html.native-fullscreen .post-card.info-idle .media-pagination,
+html.native-fullscreen .post-card.info-idle .media-arrow,
+html.native-fullscreen .post-card.info-idle .unseen-mark,
+html.native-fullscreen .post-card.info-idle .stage-fullscreen { opacity: 0; pointer-events: none; }
 
-/* Native monitor fullscreen keeps the normal player UI and only removes the
-   navigation sidebar, giving the feed the additional horizontal space. */
+/* Fullscreen removes every layout gutter; controls overlay the media. */
 html.native-fullscreen .sidebar,
 html.native-fullscreen .browse-actions,
 html.native-fullscreen .account-page-bar,
 html.native-fullscreen .stage-fullscreen { display: none !important; }
+/* Keep the existing account return action reachable without reserving space. */
+html.native-fullscreen #accountPageBar:not(.hidden) {
+  display: flex !important; position: fixed; top: 0; left: 0; z-index: 30;
+  min-height: 72px; padding: 16px; border: 0; background: transparent;
+  opacity: 0; transition: opacity 180ms ease;
+}
+html.native-fullscreen #accountPageBar > :not(#accountBack) { display: none; }
+html.native-fullscreen #accountPageBar:hover,
+html.native-fullscreen #accountPageBar:focus-within { opacity: 1; }
+html.native-fullscreen #accountBack {
+  width: auto; padding: 0 14px; color: white; background: rgb(31 35 39 / .85);
+  border: 1px solid rgb(255 255 255 / .25); border-radius: 8px;
+}
+html.native-fullscreen #accountBack::after { content: ' Back'; font-size: 13px; }
 html.native-fullscreen .shell { height: 100vh; }
+html.native-fullscreen .content { width: 100%; height: 100vh; }
+html.native-fullscreen .feed { scrollbar-width: none; }
+html.native-fullscreen .feed::-webkit-scrollbar { display: none; }
+html.native-fullscreen .post-card { width: 100%; max-width: none; height: 100%; min-height: 0; margin: 0; padding: 0; }
+html.native-fullscreen .media-stage { width: 100%; max-width: none; height: 100%; border: 0; border-radius: 0; box-shadow: none; }
+html.native-fullscreen .media-item { background: #000; }
+html.native-fullscreen .post-actions { z-index: 5; }
 [data-theme="light"] .post-info { color: white; }
 .post-account { font-size: 14px; font-weight: 700; }.post-title { margin-top: 5px; max-width: 630px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }.post-meta { margin-top: 4px; color: rgb(225 225 225); font-size: 11px; }
 .empty { height: 100%; display: grid; place-items: center; color: rgb(var(--dim)); text-align: center; }.empty strong { display: block; margin-bottom: 6px; color: rgb(var(--text)); font-size: 16px; }

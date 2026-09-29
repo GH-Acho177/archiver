@@ -11,6 +11,8 @@ packaging/ffprobe.exe
 
 # ── Personal config / runtime data ────────────────────────────────────────────
 config/x_cookies.txt
+config/viewer_index_cache.json
+config/viewer_index_cache.tmp
 config/douyin_cookies.txt
 config/douyin_edge_profile/
 config/xiaohongshu_cookies.txt
