@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" type="image/png" href="Archiver_Viewer.png">
   <title>Archiver Viewer</title>
-  <link rel="stylesheet" href="style.css?v=16">
+  <link rel="stylesheet" href="style.css?v=18">
 </head>
 <body>
   <header class="titlebar">
@@ -69,6 +69,7 @@
         <div class="media-error hidden">This local file cannot be played.</div>
       </section>
       <aside class="post-actions">
+        <button class="action-button hidden" data-action="daily-list" title="Open daily list" aria-label="Open daily list"><span><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 5h14v15H5z M8 3v4 M16 3v4 M5 10h14 M8 13h2 M14 13h2 M8 16h2 M14 16h2" stroke="currentColor" stroke-width="1.7" style="fill:none" /></svg></span><small>Daily list</small></button>
         <button class="account-avatar" data-action="account" title="View account"><img alt=""></button>
         <button class="action-button" data-action="like" title="Like (L)"><span>♥</span><small>Like</small></button>
         <button class="action-button" data-action="save" title="Save (S)"><span>★</span><small>Save</small></button>
@@ -92,6 +93,6 @@
   </template>
 
   <div class="toast" id="toast"></div>
-  <script src="app.js?v=15" defer></script>
+  <script src="app.js?v=18" defer></script>
 </body>
 </html>

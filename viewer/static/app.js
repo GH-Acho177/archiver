@@ -6,6 +6,9 @@ const gridTemplate = document.querySelector('#gridPostTemplate');
 const stats = document.querySelector('#stats');
 const playlistRuns = launchParams.get('runs') || '';
 const dailyDay = launchParams.get('day') || '';
+// Merely entering Browse must stay silent. Explicit playlists/posts may play.
+let autoplayEnabled = Boolean(dailyDay || playlistRuns || launchParams.get('file'));
+let playbackSuspended = false;
 let filter = 'all', platform = 'all', offset = 0, total = 0, loading = false, ended = false;
 let feedGeneration = 0;
 let activeCard = null, toastTimer = null, infoIdleTimer = null, selectedAccount = null;
@@ -62,6 +65,7 @@ async function refreshStats() {
 function createPost(post, position = 0) {
   const card = template.content.firstElementChild.cloneNode(true);
   card.classList.add('info-idle');
+  card.querySelector('[data-action="daily-list"]').classList.toggle('hidden', !dailyDay);
   card.querySelector('.unseen-mark').classList.toggle('hidden', Boolean(post.state?.viewed));
   card.dataset.key = post.key; card.dataset.position = String(position);
   card.dataset.mediaPage = '0'; card.post = post;
@@ -95,6 +99,8 @@ function createPost(post, position = 0) {
   });
   strip.addEventListener('scroll', () => {
     const page = Math.round(strip.scrollLeft / Math.max(strip.clientWidth, 1));
+    const changedMedia = page !== Number(card.dataset.visibleMediaPage || 0);
+    card.dataset.visibleMediaPage = String(page);
     if (card.dataset.mediaTarget === undefined) {
       if (page !== Number(card.dataset.mediaPage)) hidePostInfo(card);
       card.dataset.mediaPage = String(page);
@@ -103,6 +109,7 @@ function createPost(post, position = 0) {
     if (post.media.length > 1) counter.textContent = `${page + 1} / ${post.media.length}`;
     updateOrientation(card);
     updateProgress(card);
+    if (changedMedia && card === activeCard) playVisibleMedia(card);
   }, {passive: true});
   if (post.media.length > 1) {
     counter.textContent = `1 / ${post.media.length}`;
@@ -212,7 +219,7 @@ async function saveState(card, patch) {
     const saved = await api('/api/state', {method: 'POST', body: JSON.stringify({key: card.post.key, ...patch})});
     Object.assign(card.post.state, saved.state); updateButtons(card); refreshStats();
     if (saved.deletion?.status === 'pending') {
-      toast('Post queued for deletion in 5 minutes · Dislike again to undo');
+      toast('Post queued for deletion in 30 seconds · Dislike again to undo');
     } else if (saved.deletion?.status === 'cancelled') {
       toast('Scheduled deletion cancelled');
     }
@@ -226,6 +233,7 @@ function handleAction(card, action) {
   if (action === 'dislike') saveState(card, {reaction: state.reaction === 'dislike' ? null : 'dislike'});
   if (action === 'save') saveState(card, {saved: !state.saved});
   if (action === 'account') openAccount(card.post, card);
+  if (action === 'daily-list') openDailyList();
   if (action === 'previous-media') moveMedia(card, -1);
   if (action === 'next-media') moveMedia(card, 1);
   if (action === 'fullscreen') {
@@ -274,13 +282,26 @@ document.addEventListener('fullscreenchange', () => {
     'native-fullscreen', Boolean(document.fullscreenElement));
 });
 
-function togglePlayback(video) { video.paused ? video.play().catch(() => {}) : video.pause(); }
+function playVisibleMedia(card) {
+  const video = currentVideo(card);
+  document.querySelectorAll('video').forEach(other => { if (other !== video) other.pause(); });
+  if (video && autoplayEnabled && !playbackSuspended && !document.hidden && card === activeCard) {
+    video.play().catch(() => {});
+  }
+}
+
+function togglePlayback(video) {
+  autoplayEnabled = true; playbackSuspended = false;
+  video.paused ? video.play().catch(() => {}) : video.pause();
+}
 
 window.viewerPauseAll = () => {
+  playbackSuspended = true;
   document.querySelectorAll('video').forEach(video => video.pause());
 };
 
 function moveMedia(card, direction) {
+  autoplayEnabled = true;
   const strip = card.querySelector('.media-strip');
   const measured = Math.round(strip.scrollLeft / Math.max(strip.clientWidth, 1));
   const stored = Number(card.dataset.mediaTarget ?? card.dataset.mediaPage);
@@ -405,6 +426,7 @@ async function showAccountsPage() {
 }
 
 function openAccount(post, sourceCard = null) {
+  document.querySelector('#dailyHeading')?.classList.add('hidden');
   document.querySelector('#browseActions').classList.add('hidden');
   accountListReturn = !document.querySelector('#accountsPage').classList.contains('hidden');
   document.querySelector('#accountsPage').classList.add('hidden');
@@ -450,10 +472,15 @@ function closeAccount() {
     } else reloadFeed();
     return;
   }
+  if (dailyDay && selectedAccount) { openDailyList(); return; }
   selectedAccount = null;
   collectionPage = null;
   document.querySelector('#browseActions').classList.remove('hidden');
-  filter = 'all';
+  filter = dailyDay ? (launchParams.get('dailyFilter') === 'unseen' ? 'unseen' : 'all') : 'all';
+  if (dailyDay) {
+    document.querySelector('#browseActions').classList.add('hidden');
+    document.querySelector('#dailyHeading')?.classList.remove('hidden');
+  }
   document.querySelectorAll('.nav-item').forEach(item =>
     item.classList.toggle('active', item.dataset.filter === 'all'));
   document.querySelector('#accountPageBar').classList.add('hidden');
@@ -475,12 +502,23 @@ function closeAccount() {
   }
 }
 
+function openDailyList() {
+  if (!dailyDay) return;
+  homeReturn = null; accountGridReturn = null; pendingPlaybackFocus = null; pendingGridFocus = null;
+  accountListReturn = false;
+  document.querySelector('#accountsPage').classList.add('hidden');
+  document.querySelector('#dailyHeading')?.classList.add('hidden');
+  feed.classList.remove('hidden');
+  openCollection('daily');
+}
+
 function openCollection(name) {
   document.querySelector('#browseActions').classList.add('hidden');
   selectedAccount = null;
   collectionPage = name;
   const labels = {liked: 'Liked posts', saved: 'Saved posts', disliked: 'Deleted posts'};
-  const label = labels[name] || 'Posts';
+  const label = name === 'daily' ? `Daily list · ${dailyDay}` : labels[name] || 'Posts';
+  if (name === 'daily') filter = launchParams.get('dailyFilter') === 'unseen' ? 'unseen' : 'all';
   document.querySelector('#accountPageName').textContent = label;
   document.querySelector('#accountPageMeta').textContent = 'loading posts…';
   document.querySelector('#accountPageBar').classList.add('collection-page');
@@ -544,6 +582,7 @@ function setAccountFilter(nextFilter) {
 }
 
 function startAccountPlayback(order, start = 0, key = '') {
+  autoplayEnabled = true; playbackSuspended = false;
   if (order === 'random') {
     reseedFeed();
     pendingPlaybackFocus = null;
@@ -575,7 +614,7 @@ const observer = new IntersectionObserver(entries => {
       if (video) {
         if (card.dataset.restorePaused === 'true') {
           video.pause(); delete card.dataset.restorePaused;
-        } else video.play().catch(() => {});
+        } else playVisibleMedia(card);
       }
       // Every playback refreshes recency; it is the weighting signal for the
       // next randomized session, not merely a one-time seen flag.
@@ -596,10 +635,11 @@ async function loadMore() {
       ? `&account_id=${encodeURIComponent(selectedAccount.id)}` : '';
     const selectedPlatform = selectedAccount ? selectedAccount.platform : platform;
     const libraryPage = Boolean(selectedAccount || collectionPage);
-    const order = dailyDay || playlistRuns || (libraryPage && accountView !== 'random') ? 'newest' : 'random';
+    const inDailyList = dailyDay && !selectedAccount && (!collectionPage || collectionPage === 'daily');
+    const order = inDailyList || (!selectedAccount && playlistRuns) || (libraryPage && accountView !== 'random') ? 'newest' : 'random';
     const pageSize = isGridPage() ? 60 : 16;
     const pageStart = offset;
-    const playlistQuery = dailyDay ? `&day=${encodeURIComponent(dailyDay)}` : playlistRuns ? `&runs=${encodeURIComponent(playlistRuns)}` : '';
+    const playlistQuery = inDailyList ? `&day=${encodeURIComponent(dailyDay)}` : !selectedAccount && playlistRuns ? `&runs=${encodeURIComponent(playlistRuns)}` : '';
     const data = await api(`/api/feed?filter=${encodeURIComponent(filter)}&platform=${encodeURIComponent(selectedPlatform)}${accountQuery}${playlistQuery}&seed=${encodeURIComponent(feedSeed)}&order=${order}&offset=${offset}&limit=${pageSize}`);
     // A navigation may have replaced the feed while this request was in
     // flight. Never insert relative to a loader from the previous feed.
@@ -711,6 +751,12 @@ document.querySelectorAll('[data-account-view]').forEach(button => button.addEve
     setAccountView('grid'); reloadFeed();
   } else startAccountPlayback(button.dataset.accountView);
 }));
+// Navigation enables playback for the next visible post, not on page entry.
+feed.addEventListener('wheel', () => { autoplayEnabled = true; }, {passive: true});
+feed.addEventListener('touchmove', () => { autoplayEnabled = true; }, {passive: true});
+feed.addEventListener('pointerdown', event => {
+  if (event.target === feed || event.target.closest?.('.media-strip')) autoplayEnabled = true;
+}, {passive: true});
 feed.addEventListener('scroll', () => {
   if (isGridPage()
       && feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 500) loadMore();
@@ -783,6 +829,7 @@ document.addEventListener('keydown', event => {
   const card = keyboardCard();
   if (!card) return;
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    autoplayEnabled = true;
     event.preventDefault(); const sibling = event.key === 'ArrowDown' ? card.nextElementSibling : card.previousElementSibling;
     if (sibling?.classList.contains('post-card')) sibling.scrollIntoView({behavior: 'smooth'});
   }
@@ -823,11 +870,17 @@ document.addEventListener('keyup', event => {
   if (event.key === 'ArrowRight') finishRightHold(true);
 });
 window.addEventListener('blur', () => {
+  playbackSuspended = true;
   finishRightHold(false);
   document.querySelectorAll('video').forEach(video => video.pause());
 });
+window.addEventListener('focus', () => { playbackSuspended = false; });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) window.viewerPauseAll();
+});
 window.addEventListener('message', event => {
   if (event.data?.type === 'archiver:pause-viewer') {
+    playbackSuspended = true;
     document.querySelectorAll('video').forEach(video => video.pause());
   }
   if (event.data?.type === 'archiver:viewer-fullscreen-changed') {
@@ -841,6 +894,7 @@ if (dailyDay) {
   document.querySelector('#browseActions').classList.add('hidden');
   const heading = document.createElement('div');
   heading.className = 'account-page-bar';
+  heading.id = 'dailyHeading';
   heading.textContent = `Daily list · ${dailyDay} · ${filter === 'unseen' ? 'Unseen' : 'All posts'} · Newest first`;
   feed.before(heading);
 }

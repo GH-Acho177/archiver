@@ -33,7 +33,7 @@ The desktop application has four destinations:
 | **Account** | Add, search, group, move, inspect, verify, rename, or remove tracked accounts. |
 | **Setting** | Configure download location, workers, pacing, scheduling, cookies, Viewer playback, language, theme, Telegram, and databases. |
 
-Archiver always opens on **Sync**. Keyboard navigation uses `Ctrl+1` through `Ctrl+4`; `Ctrl+F` focuses the active search field and `Ctrl+S` saves Settings.
+Archiver opens on **Browse**, with the archive occupying the main canvas. Browse, Account, and Setting are available in the top navigation. **Sync now** and **Sync page** are grouped in the upper-right: the former starts an Update sync after choosing account groups, while the latter opens the full controls and history. The right-hand workspace contains the Daily list calendar and can be collapsed for more viewing space. Fullscreen removes all surrounding navigation. Keyboard navigation retains `Ctrl+1` for Sync, `Ctrl+2` for Browse, `Ctrl+3` for Account, and `Ctrl+4` for Setting; `Ctrl+F` focuses the active search field and `Ctrl+S` saves Settings.
 
 ## Synchronization modes
 
@@ -67,17 +67,20 @@ Viewer features include:
 - Newest-first and random account playback.
 - Likes, saves, view history, last-seen weighting, and keyboard controls.
 - Shared theme, default volume, and loop settings.
+- Browse navigation is arranged vertically above the account avatar, with no visible feed scrollbar and minimal playback margins. Wheel, touch, and keyboard navigation remain available.
+- Entering Browse leaves videos paused. Opening a post or playlist, or navigating through posts and media, enables autoplay; background and hidden playback remain paused.
+- From a daily playlist, the account avatar opens that account's posts. A separate **Daily list** button opens the selected day's grid.
 - Controls remain visible in normal and maximized windows. In fullscreen they auto-hide; only the first media in a post briefly shows controls automatically.
 - Hover over the top-left corner of fullscreen account view to reveal **Back**. From playback it returns to the account grid; from the grid it returns to the previous page.
 - Startup restores a saved metadata index and scans the archive in the background instead of waiting for the media disk. The first launch builds the cache while the viewer shows an indexing message.
 
 ### Daily list and sync playlists
 
-Open **Sync → Daily list** to browse a monthly calendar. Large numbers are calendar dates; smaller labels show the total posts and the number still unseen. Select a day, then choose **Play all** or **Play unseen**. Today, Yesterday, and month navigation are available.
+Use the calendar in the right-hand workspace, or open **Sync → Daily list** for the expanded calendar. Large numbers are calendar dates; smaller badges show only the unseen posts remaining. Days with nothing unseen have no badge, and the month summary shows the remaining unseen count. Select a day, then choose **Play all** or **Play unseen**. Today and month navigation are available; selected-date details are not repeated below the calendar.
 
 Daily lists use the publication date recorded in archive filenames, **not the download date**. Posts without a known publication date remain available in Browse but are not assigned to a calendar day. Multi-file posts count once, and posts marked for deletion are excluded.
 
-Calendar requests use the cached index. Changes to archive metadata trigger a background refresh; **Refresh** also requests a background scan. Existing counts remain visible while it runs. Unseen playback keeps a stable session sequence so marking a post viewed does not skip later posts.
+Calendar requests use the cached index. Changes to archive metadata trigger a background refresh. For files changed outside Archiver, use **Setting → Viewer → Refresh local archive** to request a manual background scan; this does not download posts. Existing counts remain visible while it runs. Unseen playback keeps a stable session sequence so marking a post viewed does not skip later posts.
 
 For a download-based playlist instead, select one or more runs in **Sync → History** and play their downloaded posts.
 
@@ -97,7 +100,7 @@ Useful shortcuts:
 
 ### Delayed deletion
 
-Marking a post for deletion schedules every media file belonging to that post for deletion after five minutes. Removing the mark during that window cancels the job. The queue is durable across restarts, and choosing **Quit** from the tray completes all pending jobs immediately. Closing the window with `X` only sends Archiver to the tray.
+Marking a post for deletion schedules every media file belonging to that post for deletion after 30 seconds. Removing the mark during that window cancels the job. The queue is durable across restarts, and choosing **Quit** from the tray completes all pending jobs immediately. Closing the window with `X` only sends Archiver to the tray.
 
 Deleted posts remain as non-playable records in the **Deleted** collection and are excluded from future account sync downloads. The Viewer database is stored in the active profile's `viewer.db` (by default `config/viewer.db`).
 

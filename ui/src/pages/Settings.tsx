@@ -6,6 +6,7 @@ import {
   PLATFORM_META, type AppSettings, type TgStatus,
 } from "../api";
 import { PlatformChip } from "../components/PlatformChip";
+import { ArchiveRefresh } from "../components/ArchiveRefresh";
 import { useLang, type Lang, type Theme } from "../i18n";
 
 const COOKIE_PLATFORMS = ["x", "douyin", "bilibili", "xiaohongshu"] as const;
@@ -168,6 +169,7 @@ export default function Settings({ active }: { active: boolean }) {
         {/* Viewer playback */}
         <section>
           <h2 className="text-sm font-semibold text-text mb-1">Viewer</h2>
+          <ArchiveRefresh />
           <p className="mb-3 text-xs text-dim">Playback preferences used by Browse.</p>
           <div className="overflow-hidden rounded-md border border-border bg-panel">
             <div className="flex min-h-16 items-center gap-5 px-4 py-3">

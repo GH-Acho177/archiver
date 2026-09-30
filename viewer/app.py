@@ -750,7 +750,7 @@ def _queue_post_deletion(post: dict) -> str:
             path = index.media.get(str(media.get("token") or ""))
             if path:
                 paths.append(str(path.resolve()))
-    delete_after = datetime.now(timezone.utc) + timedelta(minutes=5)
+    delete_after = datetime.now(timezone.utc) + timedelta(seconds=30)
     snapshot = {key: value for key, value in post.items() if key != "state"}
     with db_lock, closing(_connect()) as connection:
         connection.execute("""

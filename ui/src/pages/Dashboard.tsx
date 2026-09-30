@@ -117,7 +117,7 @@ const DEFAULT_STATUS: Status = {
 
 // ── Start sync modal ──────────────────────────────────────────────────────────
 
-function StartSyncModal({ mode, fromDays, onClose, onStart }: {
+export function StartSyncModal({ mode, fromDays, onClose, onStart }: {
   mode: "update" | "full";
   fromDays: number;
   onClose: () => void;
