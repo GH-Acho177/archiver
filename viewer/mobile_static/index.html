@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#0c131d"><title>Archiver Mobile</title><link rel="stylesheet" href="/mobile.css"><script src="/mobile.js" defer></script></head>
+<body>
+<section id="pairing" class="pairing"><form id="pairForm"><span class="eyebrow">ARCHIVER</span><h1>Your archive,<br>in your hands.</h1><p>Enter the six-digit code shown in desktop Settings → Mobile access.</p><label for="pin">Pairing code</label><input id="pin" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required placeholder="000000"><button id="pairButton" type="submit">Connect</button><p class="muted">Use trusted Wi-Fi. Your PC must remain on.</p></form></section>
+<main id="app" hidden>
+<header><strong>Archiver</strong><button id="logout">Disconnect</button></header>
+<nav aria-label="Library"><button data-view="all" aria-pressed="true">Home</button><button data-view="liked">Liked</button><button data-view="saved">Saved</button><button data-view="accounts">Accounts</button><button data-view="daily">Daily</button></nav>
+<section id="calendar" hidden><div class="month-nav"><button id="prevMonth" aria-label="Previous month">‹</button><h2 id="monthTitle"></h2><button id="nextMonth" aria-label="Next month">›</button></div><p class="muted">Select a publication date · Counts show unseen posts</p><div id="days"></div></section>
+<section id="accounts" hidden><label class="sr-only" for="search">Search accounts</label><input id="search" type="search" placeholder="Search accounts"><div id="accountList"></div></section>
+<section id="library"><div class="library-heading"><h2 id="heading">Home</h2><button id="refresh">Refresh</button></div><div id="grid"></div><p id="empty" hidden>No posts found.</p><button id="more">Load more</button></section>
+</main>
+<section id="player" hidden aria-label="Media player"><div class="player-top"><button id="back">← Back</button><button id="person" title="Open account"></button><button id="full" aria-label="Toggle fullscreen">⛶</button></div><div id="media"></div><div class="player-bottom"><p id="title"></p><div class="media-nav"><button id="prevMedia" aria-label="Previous media">‹</button><span id="counter"></span><button id="nextMedia" aria-label="Next media">›</button></div><div class="post-nav"><button id="prevPost">↑ Previous</button><button id="like">♡ Like</button><button id="save">☆ Save</button><button id="nextPost">Next ↓</button></div><p id="playHint" class="muted" hidden>Tap the video to play. Your browser may require a tap for sound.</p></div></section>
+<div id="notice" role="status" hidden></div>
+</body></html>
