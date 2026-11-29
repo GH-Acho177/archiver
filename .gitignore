@@ -10,6 +10,11 @@ packaging/ffmpeg.exe
 packaging/ffprobe.exe
 
 # ── Personal config / runtime data ────────────────────────────────────────────
+/config/
+.venv/
+.venv312/
+.pytest_cache/
+pytest-cache-files-*/
 config/x_cookies.txt
 config/viewer_index_cache.json
 config/viewer_index_cache.tmp
