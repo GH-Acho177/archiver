@@ -1,5 +1,74 @@
 # Archiver
 
+### Navigation and background tasks
+
+Browse has a shared Back history for account pages, collections and daily feeds,
+including the previous filter, post, media and playback position. Alt+Left goes
+back; the desktop shell also offers a return button for pages opened from
+Tracking or Sync. Browse's **Archive accounts** lists local content; **Tracking**
+manages future synchronization.
+
+**Preserved posts** opens the shared `未分类` collection, with platform and original
+account search and a button to open its folder. Untrack and archive cleanup show
+estimated keep/delete counts before confirmation. **Delete post** removes local
+files after 30 seconds; clicking Delete again within that window cancels deletion.
+Deletion does not display a toast. Background tasks retain cleanup
+results and failures, show account names and kept/deleted counts, and offer Retry.
+The compact task control remains available in fullscreen.
+
+Settings show load failures, unsaved changes and save progress. Theme, language,
+download folder, mobile access and mirror controls apply immediately; other
+options require Save, and configuration-folder changes require a restart.
+**Low resource sync** uses one account and one media task at a time, longer request
+intervals, and a default 2048 KiB/s media limit. The per-account limit is configurable
+(0 means unlimited outside low resource mode); concurrent accounts in normal mode
+can use more aggregate bandwidth. Hidden sync pages stop polling logs and refresh
+status less often. Press **?** in Browse for player controls. Calendar dates open
+with a double-click or Enter.
+
+The **Home** button inside Browse also preserves its previous list and post/media
+position when returning from accounts or collections. Clicking Home while already
+there does not reload or reshuffle it.
+
+**Deleted → Clear deleted history** clears completed entries from the list only.
+It preserves pending deletions, errors, and the records that prevent deleted
+posts from being downloaded again. It does not delete any additional media.
+
+Account-list and Browse account pages share one **Untrack** confirmation, which
+explains that liked or saved posts are preserved in 未分类 and remaining posts are deleted in the background.
+Sync progress uses the current run's queued posts instead of lifetime archive
+totals. Streaming downloaders show `?` until a run total is known.
+
+Switching away from **Browse** and back preserves the current list, post, media,
+and position for the running session. Playback pauses while Browse is inactive
+and does not automatically resume when returning. Opening a specific account,
+daily list, or sync playlist still navigates to that requested destination.
+
+### Background account deletion
+
+Account-wide deletion runs in a persistent background queue with progress and
+failure notices. You can keep browsing while it scans and removes files; there
+is no 30-second delay. Interrupted account jobs resume after restart. Normal
+sync waits until account deletion finishes to avoid downloading the same account
+while it is being removed.
+
+Accounts under **Archived only** also have a **Delete** button and right-click
+Delete action. After confirmation, unprotected posts for that account are removed in
+the background, and the account list refreshes when the job completes.
+
+### Portrait mirror (desktop)
+
+In **Settings → Portrait mirror**, select a second display and enable mirroring.
+Portrait images and videos appear on both screens; the second screen fits the media
+without cropping and stays silent. Playback, seeking, speed, looping, and media
+changes follow the main player, with periodic drift correction (not frame-locked).
+Landscape media, grid pages, minimizing, and tray mode hide the mirror. Keep the
+main window on a different display. Hover the mirror for controls; Escape closes
+it for the current media. A disconnected monitor does not interrupt main playback.
+The preference is saved in the existing configuration folder; no database or media
+paths are changed. Mirroring adds a second video decoder, so very demanding videos
+may require disabling it on slower hardware.
+
 Archiver is a Windows desktop application for continuously backing up creator media from **X**, **Douyin**, **Bilibili**, and **Xiaohongshu**. It combines account tracking, incremental and complete synchronization, archive maintenance, remote-availability checks, Telegram control, and a local media viewer in one application.
 
 [![Release](https://img.shields.io/github/v/release/GH-Acho177/archiver?display_name=tag)](https://github.com/GH-Acho177/archiver/releases/latest)
@@ -104,6 +173,19 @@ Marking a post for deletion schedules every media file belonging to that post fo
 
 Deleted posts remain as non-playable records in the **Deleted** collection and are excluded from future account sync downloads. The Viewer database is stored in the active profile's `viewer.db` (by default `config/viewer.db`).
 
+## Mobile viewing (same Wi-Fi)
+
+Open **Setting → Mobile access** on the desktop. Select your private LAN IPv4 address and enable sharing. Scan the QR code with your phone, then enter the six-digit pairing code shown on the desktop. If Windows Firewall prompts, allow Archiver on **private networks only**. Both devices must be able to reach each other; guest Wi-Fi/client isolation can prevent this.
+
+- Home, Liked, Saved, account grids, and a publication-date calendar are available in the phone browser.
+- Tap a post to play, swipe left/right between media, and up/down between posts. Likes, saves, and viewed status are shared with the desktop.
+- Browsers may require a tap to start video with sound. Media is streamed in its original format with range-request support for seeking; formats unsupported by the phone are not transcoded yet.
+- Pairing codes expire after five minutes and rotate after successful pairing. Device sessions last 12 hours. **Revoke all devices** removes paired access; disabling sharing also revokes sessions.
+- Sharing is off by default and must be enabled again after restarting Archiver. The PC must remain on and Archiver must remain running (it can stay in the tray).
+- This is a separate viewer-only service: it does not expose desktop settings, credentials, sync administration, or file-deletion controls. Pairing codes and session tokens are held in memory, not saved to your profile.
+
+**Use only a trusted private network.** This initial version uses unencrypted HTTP, not HTTPS. Do not use public Wi-Fi, configure router port forwarding, or expose the service to the internet. Already downloaded media cannot be withdrawn by revoking access. There is no remote-access or offline mode yet.
+
 ## Installation
 
 Download the latest Windows installer from [GitHub Releases](https://github.com/GH-Acho177/archiver/releases/latest).
@@ -121,9 +203,9 @@ Export Netscape-format `cookies.txt` files from a browser session already logged
 
 Import each file from **Setting → Cookies**. Cookies and browser profiles are local runtime data and are excluded from Git.
 
-Douyin account enumeration uses a dedicated Edge profile when required by the platform. Do not use that profile for ordinary browsing; Archiver manages it during scans.
+Douyin account enumeration uses one dedicated **headless Edge** process per sync when required by the platform. It reuses that process for all Douyin accounts, so synchronization does not create visible Edge windows or compete with GPU-heavy desktop applications. Do not use the dedicated profile for ordinary browsing; Archiver manages it during scans.
 
-If Archiver cannot establish browser control, it stops further browser launches for that sync instead of repeatedly opening blank windows. Close the dedicated Edge windows and retry the sync after resolving any verification or browser-startup issue.
+If manual browser verification is required, set `ARCHIVER_DOUYIN_HEADLESS=0` before launching Archiver to opt into one minimized visible Edge window. If Archiver cannot establish browser control, it stops further browser launches for that sync instead of repeatedly opening blank windows.
 
 ## Adding accounts
 
@@ -138,7 +220,7 @@ Supported inputs include:
 | Bilibili | `https://space.bilibili.com/UID` or a UID |
 | Xiaohongshu | A profile link, share message, or `xhslink.cn` short link |
 
-Renaming a creator group also renames its archive folder and rewrites stored path references. Removing an account removes its downloader records; empty creator groups are cleaned automatically.
+Renaming a creator group also renames its archive folder and rewrites stored path references. Each account page has a **Delete account** button. After confirmation, untracking preserves liked or saved posts in the shared 未分类 folder and permanently deletes the remaining posts in the background, without a keep-posts option, 30-second delay, or undo. Other accounts in the same creator group are unaffected. Untracking is blocked during an active download. Downloader records are removed after media deletion, and empty creator groups are cleaned automatically. In Telegram, reply `DELETE` to confirm untracking and deletion of unprotected posts. Individual post deletion still retains its 30-second undo window.
 
 ## Telegram bot
 

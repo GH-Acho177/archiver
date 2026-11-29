@@ -12,6 +12,7 @@ dependencies = [
     "pydantic==2.9.2",
     "pystray>=0.19.5",
     "pywebview>=5",
+    "qrcode>=8,<9",
     "truststore>=0.10",
     "uvicorn[standard]>=0.30",
     "websockets>=12,<16",
