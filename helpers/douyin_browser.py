@@ -28,6 +28,12 @@ _ACCOUNT_COOLDOWN_SECONDS = 2.0
 _SCROLL_INTERVAL_SECONDS = 1.5
 
 
+def _headless_enabled() -> bool:
+    """Run the sync-only Edge instance without creating a desktop window."""
+    value = os.environ.get("ARCHIVER_DOUYIN_HEADLESS", "1").strip().lower()
+    return value not in {"0", "false", "no", "off", "visible"}
+
+
 def begin_browser_session() -> None:
     """Keep one Edge instance alive for all accounts in the current sync."""
     global _SESSION_ACTIVE, _SESSION_ERROR
@@ -281,6 +287,7 @@ async def _fetch_user_posts_locked(
     browser_started = not port
     if browser_started:
         port = _free_port()
+        headless = _headless_enabled()
         command = [
             _edge_executable(),
             f"--user-data-dir={profile}",
@@ -291,11 +298,22 @@ async def _fetch_user_posts_locked(
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
-            "--start-minimized",
-            "--new-window",
-            "--window-size=1280,900",
             "about:blank",
         ]
+        if headless:
+            # The sync browser is only a CDP transport. Keeping it headless
+            # avoids Edge windows, compositor work, and GPU contention with
+            # other desktop applications such as games.
+            command[command.index("about:blank"):command.index("about:blank")] = [
+                "--headless=new", "--disable-gpu", "--hide-scrollbars",
+            ]
+        else:
+            # Visible mode is an escape hatch for manual verification. It is
+            # opt-in so normal syncs never create a new Edge window.
+            command[command.index("about:blank"):command.index("about:blank")] = [
+                "--start-minimized", "--window-size=1280,900",
+            ]
+        print(f"[browser] Starting Edge ({'headless' if headless else 'visible'} sync mode)")
         try:
             process = subprocess.Popen(command)
         except OSError as exc:

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import threading
 import unittest
 from pathlib import Path
@@ -47,6 +48,25 @@ class BrowserRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     pass
             launch.assert_not_called()
             probe.assert_awaited_once()
+
+    async def test_sync_edge_starts_headless_by_default(self):
+        with patch.dict(os.environ, {"ARCHIVER_DOUYIN_HEADLESS": "1"}), \
+             patch.object(browser, '_edge_executable', return_value='edge'), \
+             patch.object(browser, '_free_port', return_value=1234), \
+             patch.object(browser.subprocess, 'Popen') as launch, \
+             patch.object(browser, '_json_url', AsyncMock(side_effect=RuntimeError('unreachable'))), \
+             patch.object(browser, '_close_browser', AsyncMock()):
+            with self.assertRaises(RuntimeError):
+                async for _ in browser.fetch_user_posts('account', profile_dir=Path.cwd()):
+                    pass
+            command = launch.call_args.args[0]
+            self.assertIn('--headless=new', command)
+            self.assertIn('--disable-gpu', command)
+            self.assertNotIn('--new-window', command)
+
+    def test_visible_edge_mode_is_opt_in(self):
+        with patch.dict(os.environ, {"ARCHIVER_DOUYIN_HEADLESS": "0"}):
+            self.assertFalse(browser._headless_enabled())
 
     async def test_cancel_releases_profile_lock(self):
         entered = asyncio.Event()

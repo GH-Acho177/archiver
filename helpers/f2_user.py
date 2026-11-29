@@ -134,6 +134,7 @@ async def download_user(
     archive_file: str = "",
     sleep_req: float = 1.0,
     max_tasks: int = 4,
+    bandwidth_kib: int = 0,
     progress_callback=None,
 ) -> dict:
     from src.sync_exclusions import excluded_post_ids
@@ -172,6 +173,8 @@ async def download_user(
     }
 
     handler = DouyinHandler(kwargs)
+    from src.bandwidth import pace_downloader
+    pace_downloader(handler.downloader, bandwidth_kib, stop_check)
     # Archiver handles its own UI/Telegram output. A globally enabled f2 Bark
     # notifier otherwise performs an extra network request after every account.
     handler.enable_bark = False
@@ -308,12 +311,9 @@ async def download_user(
                 # actual simultaneous-post limit instead of downloading one
                 # post at a time.
                 if progress_callback:
-                    # Keep the card on cumulative remote-list progress. Using
-                    # this page's missing-item count resets (for example)
-                    # 20/400 to 0/3 and makes the bar appear stuck or jump.
-                    progress_callback(
-                        len(remote_ids), remote_total, "downloading"
-                    )
+                    # Enumeration is finished: count only this run's missing
+                    # posts, not all remote IDs or posts already on disk.
+                    progress_callback(0, len(items), "downloading")
                 for offset in range(0, len(items), max(1, max_tasks)):
                     chunk = items[offset:offset + max(1, max_tasks)]
                     try:
@@ -361,8 +361,8 @@ async def download_user(
                                 break
                     if progress_callback:
                         progress_callback(
-                            len(remote_ids),
-                            remote_total,
+                            offset if stopped else min(offset + len(chunk), len(items)),
+                            len(items),
                             "downloading",
                         )
                     if stopped:

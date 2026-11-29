@@ -121,7 +121,7 @@ def _filename_base(note_id: str, card: dict) -> str:
     return f"{date}_{note_id}_{_safe(str(title))}"
 
 
-def _download(url: str, target: Path, cookies: dict[str, str], stop_check=None) -> bool:
+def _download(url: str, target: Path, cookies: dict[str, str], stop_check=None, limiter=None) -> bool:
     if stop_check and stop_check():
         return False
     headers = {
@@ -139,6 +139,8 @@ def _download(url: str, target: Path, cookies: dict[str, str], stop_check=None) 
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
+                if limiter and not limiter.wait(len(chunk), stop_check):
+                    return False
                 output.write(chunk)
         temporary.replace(target)
         return target.stat().st_size > 0
@@ -174,9 +176,12 @@ def download_user(
     full: bool = False,
     stop_check=None,
     max_tasks: int = 3,
+    bandwidth_kib: int = 0,
     progress_callback=None,
 ) -> dict:
     from xhs_cli.client import XhsClient
+    from src.bandwidth import BandwidthLimiter
+    limiter = BandwidthLimiter(bandwidth_kib)
     from xhs_cli.cookies import cache_note_context
     from src.sync_exclusions import excluded_post_ids
     excluded = excluded_post_ids("xiaohongshu")
@@ -191,6 +196,7 @@ def download_user(
     remote_ids: set[str] = set()
     remote_names: dict[str, str] = {}
     cursor = ""
+    completed_this_run = 0
     with XhsClient(cookies, request_delay=1.0, max_retries=3) as client:
         while True:
             if stop_check and stop_check():
@@ -241,16 +247,19 @@ def download_user(
                         if not (folder / f"{base}_{role}").exists()
                     ]
                     if progress_callback:
-                        progress_callback(len(remote_ids), None, "downloading")
+                        progress_callback(completed_this_run, None, "downloading")
                     with concurrent.futures.ThreadPoolExecutor(
                         max_workers=min(3, max(1, max_tasks))
                     ) as pool:
                         futures = [
-                            pool.submit(_download, url, target, cookies, stop_check)
+                            pool.submit(_download, url, target, cookies, stop_check, limiter)
                             for url, target in jobs
                         ]
                         for future in futures:
                             future.result()
+                    completed_this_run += 1
+                    if progress_callback:
+                        progress_callback(completed_this_run, None, "downloading")
                 except Exception as exc:
                     print(f"[error] Xiaohongshu note {note_id} failed: {exc}")
             if not data.get("has_more") or not notes:
