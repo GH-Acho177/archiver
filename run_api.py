@@ -29,6 +29,8 @@ _subclass_installed: bool = False
 _fullscreen:         bool = False
 _custom_maximized:   bool = False
 _restore_bounds:     tuple[int, int, int, int] | None = None
+_portrait_mirror = None
+_instance = None
 
 
 def _asset_path(name: str) -> Path:
@@ -247,6 +249,19 @@ def _apply_thick_frame() -> None:
 # ── JS ↔ Python bridge ────────────────────────────────────────────────────────
 
 class JsApi:
+    def mirror_settings(self):
+        return _portrait_mirror.settings()
+
+    def configure_mirror(self, enabled, monitor):
+        return _portrait_mirror.configure(enabled, monitor)
+
+    def mirror_update(self, state):
+        if _portrait_mirror:
+            _portrait_mirror.update(state)
+
+    def mirror_has_focus(self):
+        return bool(_portrait_mirror and _portrait_mirror.has_focus())
+
     def start_drag(self) -> None:
         global _custom_maximized, _restore_bounds
         if _hwnd:
@@ -357,9 +372,16 @@ def _make_icon() -> Image.Image:
 def _show() -> None:
     if _window:
         _window.show()
+        if _hwnd:
+            hwnd = ctypes.wintypes.HWND(_hwnd)
+            if ctypes.windll.user32.IsIconic(hwnd):
+                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
 
 
 def _quit(icon: "pystray.Icon") -> None:
+    if _portrait_mirror:
+        _portrait_mirror.close()
     try:
         from viewer.app import flush_pending_deletions
         flush_pending_deletions()
@@ -377,6 +399,8 @@ def _on_started() -> None:
     if sys.platform != "win32" or not _window:
         return
     _hwnd = _find_hwnd()
+    if _instance:
+        _instance.start_listener(_show)
     if not _hwnd:
         return
     from helpers.window_icon import apply_window_icon
@@ -393,13 +417,19 @@ def _prepare_index() -> str:
     """Inject fetch/WebSocket interceptors into index.html so the React app's
     relative /api/* calls are forwarded to the FastAPI server on PORT, while
     pywebview's own HTTP server handles the static assets."""
+    from viewer.mobile_admin import DESKTOP_TOKEN
     interceptor = (
         "<script>(function(){"
         f'var A="http://127.0.0.1:{PORT}",W="ws://127.0.0.1:{PORT}";'
         "var h=location.host;"
         "window.__apiBase=A;"
         "var _f=fetch.bind(window);"
-        'window.fetch=function(u,o){if(typeof u==="string"&&u[0]==="/")u=A+u;return _f(u,o);};'
+        f'var desktopToken="{DESKTOP_TOKEN}";'
+        'window.fetch=function(u,o){if(typeof u==="string"&&u[0]==="/")u=A+u;'
+        'if(typeof u==="string"&&u.startsWith(A+"/api/mobile/")){'
+        'o=Object.assign({},o);o.headers=new Headers(o.headers);'
+        'o.headers.set("X-Archiver-Desktop",desktopToken);}'
+        'return _f(u,o);};'
         "var _W=WebSocket;"
         "window.WebSocket=function(u,p){"
         'if(typeof u==="string"){'
@@ -419,7 +449,8 @@ def _prepare_index() -> str:
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
-if __name__ == "__main__":
+def _main() -> None:
+    global _tray, _window, _portrait_mirror
     threading.Thread(target=_start_server, daemon=True).start()
     if not _wait_for_server():
         sys.exit("API server failed to start within 90 s")
@@ -438,6 +469,10 @@ if __name__ == "__main__":
         frameless=True, easy_drag=False, js_api=JsApi(), background_color="#2b2b2b",
     )
     _window.events.loaded += _apply_thick_frame
+    from viewer.portrait_mirror import PortraitMirror
+    from src.config_root import CONFIG_DIR
+    _portrait_mirror = PortraitMirror(lambda: _window, URL, CONFIG_DIR)
+    _window.events.closed += _portrait_mirror.close
     webview.start(
         _on_started,
         http_server=True,
@@ -448,3 +483,11 @@ if __name__ == "__main__":
 
     if _tray:
         _tray.stop()
+
+
+if __name__ == "__main__":
+    from src.single_instance import SingleInstance
+
+    with SingleInstance("Acho.Archiver") as _instance:
+        if _instance.is_primary:
+            _main()

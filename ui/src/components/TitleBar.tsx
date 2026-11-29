@@ -1,3 +1,5 @@
+import { useLang } from '../i18n';
+
 declare global {
   interface Window {
     pywebview?: { api: {
@@ -6,6 +8,10 @@ declare global {
       toggle_maximize(): void;
       close_window(): void;
       is_maximized(): Promise<boolean>;
+      mirror_settings(): Promise<import('./PortraitMirror').MirrorSettings>;
+      configure_mirror(enabled: boolean, monitor: string): Promise<import('./PortraitMirror').MirrorSettings>;
+      mirror_update(state: unknown): Promise<void>;
+      mirror_has_focus(): Promise<boolean>;
     }};
   }
 }
@@ -13,6 +19,7 @@ declare global {
 const api = () => window.pywebview?.api;
 
 export function TitleBar({ hideControls = false }: { hideControls?: boolean }) {
+  const { lang } = useLang();
   const [maximized, setMaximized] = useState(false);
 
   const refreshWindowState = useCallback(() => {
@@ -52,14 +59,14 @@ export function TitleBar({ hideControls = false }: { hideControls?: boolean }) {
         <button
           className="flex h-9 w-11 items-center justify-center text-dim transition-colors hover:bg-hover hover:text-text"
           onClick={() => api()?.minimize_window()}
-          title="Minimize"
+          title={lang === 'zh' ? '最小化' : 'Minimize'}
         >
           ─
         </button>
         <button
           className="flex h-9 w-11 items-center justify-center text-dim transition-colors hover:bg-hover hover:text-text"
           onClick={toggleMaximize}
-          title={maximized ? "Restore" : "Maximize"}
+          title={lang === 'zh' ? (maximized ? '还原' : '最大化') : maximized ? 'Restore' : 'Maximize'}
           aria-label={maximized ? "Restore window" : "Maximize window"}
         >
           {maximized ? (
@@ -76,7 +83,7 @@ export function TitleBar({ hideControls = false }: { hideControls?: boolean }) {
         <button
           className="flex h-9 w-11 items-center justify-center text-dim transition-colors hover:bg-[#c42b1c] hover:text-white"
           onClick={() => api()?.close_window()}
-          title="Close"
+          title={lang === 'zh' ? '关闭到托盘' : 'Close to tray'}
         >
           ✕
         </button>

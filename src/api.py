@@ -1049,7 +1049,7 @@ class AppState:
 
     def _handle_tg_pending(self, pending: dict, text: str, chat_id: int) -> None:
         if pending["action"] == "delete_account":
-            if text.strip().casefold() != "delete":
+            if text.strip().casefold() not in {"delete", "delete files"}:
                 if self._tg_bot:
                     self._tg_bot.send_message(
                         chat_id, "Account deletion cancelled."
@@ -1071,29 +1071,22 @@ class AppState:
                     )
                 return
             display = entry.handle.split("|")[0]
-            archive = _entry_archive_path(entry)
             try:
-                archive_removed = archive.is_file()
-                if archive_removed:
-                    archive.unlink()
-                self._store.remove_entry(entry.id)
-            except OSError as exc:
+                from src.account_deletion import enqueue
+                enqueue(entry.platform, entry.handle.rsplit('|', 1)[-1])
+            except (OSError, ValueError) as exc:
                 if self._tg_bot:
                     self._tg_bot.send_message(
                         chat_id, f"Could not delete account records: {exc}"
                     )
                 return
             self.log_write(
-                f"[account] Removed {entry.platform} account: {entry.handle}\n"
+                f"[account] Queued deletion of {entry.platform} account and all posts: {entry.handle}\n"
             )
             if self._tg_bot:
-                record_note = (
-                    " Archive record deleted." if archive_removed
-                    else " No archive record existed."
-                )
                 self._tg_bot.send_message(
                     chat_id,
-                    f"Deleted {display} ({entry.platform}).{record_note}",
+                    f"Deleting {display} ({entry.platform}) in the background. Liked or saved posts are preserved in 未分类; other posts are permanently deleted.",
                 )
             return
         if pending["action"] != "assign_group":
@@ -1347,7 +1340,8 @@ class AppState:
                 self._tg_bot.send_message(
                     chat_id,
                     f"Delete {display} ({entry.platform}) from {location}?\n"
-                    "Reply DELETE to confirm, or /cancel.",
+                    "Reply DELETE to untrack and permanently delete this account's posts except liked or saved posts in the background (cannot be undone). "
+                    "Use /cancel to cancel.",
                 )
             return
         # Handle pending multi-step flows (e.g. group selection after adding account)
@@ -1500,6 +1494,9 @@ class AppState:
               entry_ids: list[str] | None = None) -> dict:
         if self.running:
             return {"error": "Already running"}
+        from src.account_deletion import active as deleting_accounts
+        if deleting_accounts():
+            return {"error": "Account deletion is running in the background. Sync can start when it finishes."}
         duplicate_folder = _find_nonempty_duplicate_folder(
             self._download_root()
         )
@@ -2251,6 +2248,8 @@ class AppState:
             operation="sync",
             state="running",
             percent=None,
+            done=0,
+            total=None,
         )
 
         account_log = lambda text: self.log_write(text, account_key=progress_key)
@@ -2262,6 +2261,8 @@ class AppState:
                      if grouped else dl_root / safe_creator)
         watch_dir.mkdir(parents=True, exist_ok=True)
         before = set(watch_dir.rglob("*")) if watch_dir.exists() else set()
+        before_post_ids = _post_ids_in_files(pid, before)
+        run_total = None
 
         sleep_req = float(cfg.get("sleep_req", 1))
         account_workers = int(cfg.get("per_account_workers", 4))
@@ -2350,6 +2351,9 @@ class AppState:
 
             self.begin_print_capture(account_log)
             def _f2_progress(done, total, phase):
+                nonlocal run_total
+                if phase == 'downloading':
+                    run_total = int(total) if total is not None else None
                 effective_total = (
                     max(int(total), int(done))
                     if total is not None else None
@@ -2377,6 +2381,7 @@ class AppState:
                     archive_file=arc_f2,
                     sleep_req=sleep_req,
                     max_tasks=effective_account_workers,
+                    bandwidth_kib=int(cfg.get('bandwidth_kib', 0)),
                     progress_callback=_f2_progress,
                 ))
                 if isinstance(f2_stats, dict):
@@ -2420,6 +2425,9 @@ class AppState:
 
             self.begin_print_capture(account_log)
             def _xhs_progress(done, total, phase):
+                nonlocal run_total
+                if phase == 'downloading':
+                    run_total = int(total) if total is not None else None
                 self.progress_update(
                     progress_key,
                     state=phase,
@@ -2436,6 +2444,7 @@ class AppState:
                     full=full,
                     stop_check=self.stop_flag.is_set,
                     max_tasks=effective_account_workers,
+                    bandwidth_kib=int(cfg.get('bandwidth_kib', 0)),
                     progress_callback=_xhs_progress,
                 )
                 remote_total = int(xhs_stats.get("remote_total", 0))
@@ -2468,6 +2477,8 @@ class AppState:
                     f"  [disk] Found {seeded} existing X media files locally\n"
                 )
                 cmd = [_GALLERY_DL, "-D", str(watch_dir)]
+                if cfg.get('bandwidth_kib'):
+                    cmd += ['--limit-rate', f"{int(cfg['bandwidth_kib'])}k"]
                 cmd += ["--download-archive", arc]
                 from src.sync_exclusions import excluded_post_ids
                 excluded = sorted(excluded_post_ids("x"))
@@ -2496,6 +2507,8 @@ class AppState:
                 # Metadata requests are serialized by bilibili_slot above.
                 # Keep media concurrency modest and add jitter between videos.
                 bilibili_fragments = min(2, max(1, account_workers))
+                if cfg.get('bandwidth_kib'):
+                    bilibili_fragments = 1
                 bilibili_sleep = max(2.0, sleep_req)
                 cmd = _yt_dlp_command(bilibili_fragments) + [
                     "--sleep-requests", str(bilibili_sleep),
@@ -2504,6 +2517,8 @@ class AppState:
                     "--extractor-retries", "3",
                     "--retry-sleep", "extractor:10",
                 ]
+                if cfg.get('bandwidth_kib'):
+                    cmd += ['--limit-rate', f"{int(cfg['bandwidth_kib'])}K"]
                 seeded = _seed_bilibili_archive_from_disk(watch_dir, arc_path)
                 account_log(
                     f"  [disk] Found {seeded} existing Bilibili posts locally\n"
@@ -2578,7 +2593,7 @@ class AppState:
                         percent_match = re.search(
                             r"\b(\d{1,3}(?:\.\d+)?)%", line
                         )
-                        if percent_match:
+                        if percent_match and dl not in ('gallery-dl', 'yt-dlp'):
                             self.progress_update(
                                 progress_key,
                                 state="downloading",
@@ -2594,7 +2609,9 @@ class AppState:
                                 self.progress_update(
                                     progress_key,
                                     state="downloading",
-                                    done=len(remote_seen_ids),
+                                    done=len(remote_seen_ids - before_post_ids),
+                                    total=None,
+                                    percent=None,
                                 )
                         if dl == "yt-dlp":
                             previous_seen = len(remote_seen_ids)
@@ -2609,13 +2626,9 @@ class AppState:
                             if total_match:
                                 remote_total = int(total_match.group(1))
                             if len(remote_seen_ids) > previous_seen:
-                                percent = (
-                                    min(
-                                        100.0,
-                                        len(remote_seen_ids) / remote_total * 100.0,
-                                    )
-                                    if remote_total else None
-                                )
+                                # Remote playlist totals include archived posts.
+                                # The update boundary is unknown until listing ends.
+                                percent = None
                                 self.progress_update(
                                     progress_key,
                                     state=(
@@ -2624,8 +2637,8 @@ class AppState:
                                         else "downloading"
                                     ),
                                     percent=percent,
-                                    done=len(remote_seen_ids),
-                                    total=remote_total,
+                                    done=len(remote_seen_ids - before_post_ids),
+                                    total=None,
                                 )
                         if self.stop_flag.is_set():
                             _stop_process(proc)
@@ -2715,8 +2728,8 @@ class AppState:
             pid,
             account_id,
             watch_dir,
-            remote_seen_ids if full and remote_ids_complete else None,
-            reset_unverified=full,
+            remote_seen_ids or None,
+            reset_unverified=False,
             remote_names=remote_names,
         )
         if full:
@@ -2742,7 +2755,9 @@ class AppState:
                 else "finished" if enumeration_ok
                 else "error"
             ),
-            percent=None,
+            percent=(min(100.0, len(downloaded_post_ids) / run_total * 100.0) if run_total else None),
+            done=len(downloaded_post_ids),
+            total=(run_total if run_total is not None else len(downloaded_post_ids) if enumeration_ok and not self.stop_flag.is_set() else None),
             local=len(total_post_ids),
             remote=remote_total,
             downloaded=len(downloaded_post_ids),
@@ -2773,7 +2788,14 @@ class AppState:
 
     def _load_settings(self) -> dict:
         try:
-            return json.loads(Path(SETTINGS_FILE).read_text("utf-8"))
+            settings = json.loads(Path(SETTINGS_FILE).read_text("utf-8"))
+            if settings.get('low_resource_sync'):
+                settings.update(parallel_workers=1, per_account_workers=1)
+                if not settings.get('bandwidth_kib'):
+                    settings['bandwidth_kib'] = 2048
+                settings['sleep_req'] = max(3, float(settings.get('sleep_req', 1)))
+                settings['sleep_user'] = max(5, float(settings.get('sleep_user', 0)))
+            return settings
         except Exception:
             return {}
 
@@ -2809,7 +2831,11 @@ async def lifespan(app: FastAPI):
     # Mounted applications share Archiver's lifespan.
     from viewer.app import initialize as initialize_viewer
     initialize_viewer()
+    from src.account_deletion import start_worker
+    start_worker(_delete_account_background, lambda: state.running)
     yield
+    from viewer.mobile import service as mobile_service
+    mobile_service.stop()
 
 
 app = FastAPI(title="Archiver API", version=APP_VERSION, lifespan=lifespan)
@@ -3013,16 +3039,81 @@ def add_link(req: AddLinkRequest):
 
 @app.delete("/api/accounts/entries/{entry_id}", status_code=204)
 def remove_entry(entry_id: str):
+    if state.running:
+        raise HTTPException(409, "Stop the current download before untracking an account.")
     entry = state._store.get_entry(entry_id)
     if entry is None:
         raise HTTPException(404, "Account not found")
+    from src.account_deletion import enqueue
+    enqueue(entry.platform, entry.handle.rsplit('|', 1)[-1])
+
+
+def _finish_untracking(entry):
+    """Worker-only cleanup after the account's media has been deleted."""
     archive = _entry_archive_path(entry)
     try:
         if archive.is_file():
             archive.unlink()
     except OSError as exc:
         raise HTTPException(500, f"Could not remove account archive: {exc}") from exc
-    state._store.remove_entry(entry_id)
+    state._store.remove_entry(entry.id)
+
+
+class DeleteLocalAccountRequest(BaseModel):
+    platform: str
+    account_id: str
+
+
+@app.post("/api/accounts/delete-local", status_code=204)
+def delete_local_account(request: DeleteLocalAccountRequest):
+    if state.running:
+        raise HTTPException(409, "Stop the current download before deleting an account.")
+    from src.account_deletion import enqueue
+    enqueue(request.platform, request.account_id)
+
+
+def _delete_account_background(platform, account_id, progress):
+    from viewer.app import queue_account_deletions
+    count = queue_account_deletions(platform, account_id, progress=progress)
+    for entry in list(state._store.all_entries()):
+        if entry.platform == platform and entry.handle.rsplit('|', 1)[-1] == account_id:
+            _finish_untracking(entry)
+    state.log_write(f"[archive] Background account deletion completed: {count} posts\n")
+    return count
+
+
+@app.get('/api/accounts/deletion-jobs')
+def account_deletion_jobs():
+    from src.account_deletion import jobs
+    from viewer.app import index
+    with index.lock:
+        names = {(post['platform'], post['account_id']): post['account'] for post in index.posts}
+    for entry in state._store.all_entries():
+        names[(entry.platform, entry.handle.rsplit('|', 1)[-1])] = entry.handle.split('|', 1)[0]
+    result = jobs()
+    from viewer.app import db_lock, _connect
+    from contextlib import closing
+    with db_lock, closing(_connect()) as connection:
+        for job in result:
+            prefix = f"{job['platform']}:{job['account_id']}:"
+            job['kept'] = connection.execute('SELECT count(*) FROM retained_posts WHERE substr(post_key,1,?)=?', (len(prefix), prefix)).fetchone()[0]
+            job['account'] = names.get((job['platform'], job['account_id'])) or job.get('account') or job['account_id']
+    return result
+
+
+@app.get('/api/accounts/untrack-preview')
+def untrack_preview(platform: str, account_id: str):
+    from viewer.app import index, db_lock, _connect
+    from contextlib import closing
+    with index.lock:
+        keys = {post['key'] for post in index.posts
+                if post['platform'] == platform and post['account_id'] == account_id}
+        refreshing = index._refreshing
+    with db_lock, closing(_connect()) as connection:
+        protected = {row[0] for row in connection.execute(
+            "SELECT post_key FROM post_state WHERE reaction='like' OR saved=1 UNION SELECT post_key FROM retained_posts")}
+    kept = len(keys & protected)
+    return {'total': len(keys), 'keep': kept, 'delete': len(keys) - kept, 'refreshing': refreshing}
 
 
 class AssignRequest(BaseModel):
@@ -3233,6 +3324,8 @@ def save_config_directory(req: SaveConfigDirectoryRequest):
 
 
 class SaveSettingsRequest(BaseModel):
+    low_resource_sync:    Optional[bool] = None
+    bandwidth_kib:        Optional[int] = Field(None, ge=0, le=1048576)
     download_path:        Optional[str]   = None
     parallel_workers:     Optional[int]   = Field(None, ge=1, le=10)
     per_account_workers:  Optional[int]   = Field(None, ge=1, le=10)
@@ -4523,8 +4616,7 @@ def _reconcile_local_post_index(
             key: value for key, value in previous.items()
             if key.startswith("_")
             or (
-                verified_remote_ids is None
-                and not reset_unverified
+                not reset_unverified
                 and value.get("status") == "missing"
             )
         }
@@ -4552,8 +4644,8 @@ def _reconcile_local_post_index(
             if reset_unverified and verified_remote_ids is None:
                 status = "unchecked"
                 checked = ""
-            if verified_remote_ids is not None:
-                status = "ok" if post_id in verified_remote_ids else "gone"
+            if verified_remote_ids is not None and post_id in verified_remote_ids:
+                status = "ok"
                 checked = today
             reconciled[post_id] = {
                 "date": date_str,
@@ -4607,6 +4699,7 @@ def get_posts(platform: str, account_id: str):
                 "status": "missing",
                 "checked": meta.get("checked", ""),
                 "expected_name": meta.get("expected_name", ""),
+                "check_error": bool(meta.get("check_error")),
             })
             continue
         if not local_files:
@@ -4625,6 +4718,7 @@ def get_posts(platform: str, account_id: str):
             ),
             "checked": meta.get("checked", ""),
             "expected_name": meta.get("expected_name", ""),
+            "check_error": bool(meta.get("check_error")),
         })
     posts = sorted(
         rows,
@@ -4680,9 +4774,8 @@ def _apply_remote_list_status(
             if post_id in remote_ids:
                 meta["status"] = "ok"
                 meta["checked"] = today
-            elif complete:
-                meta["status"] = "gone"
-                meta["checked"] = today
+                meta['check_error'] = False
+            # Even a complete listing may omit private or hidden posts.
             elif meta.get("status") not in {"ok", "gone"} or not meta.get("checked"):
                 # Absence from a partial list proves nothing. Keep previously
                 # verified results, otherwise leave the post pending.
@@ -4703,328 +4796,71 @@ def _apply_remote_list_status(
     return count
 
 
-_check_jobs: dict[str, dict] = {}
+from src.archive_check import ArchiveChecks
 
 
-@app.get("/api/posts/{platform}/{account_id}/check")
+def _check_posts(platform, account):
+    return _load_post_index().get(platform, {}).get(account, {})
+
+
+def _check_command(platform, post_id):
+    cookies = PLATFORMS[platform].get('cookies_file', '')
+    urls = {
+        'x': f'https://x.com/i/status/{post_id}',
+        'bilibili': f'https://www.bilibili.com/video/{post_id}',
+        'douyin': f'https://www.douyin.com/video/{post_id}',
+        'xiaohongshu': f'https://www.xiaohongshu.com/explore/{post_id}',
+    }
+    if platform in ('bilibili', 'douyin'):
+        command = _yt_dlp_command() + ['--simulate', '--no-playlist', '--no-warnings', '--retries', '0', '--socket-timeout', '10']
+    else:
+        command = [_GALLERY_DL, '--simulate', '--retries', '0']
+    if cookies:
+        command += ['--cookies', cookies]
+    return command + [urls[platform]]
+
+
+def _save_check_result(platform, account, post_id, result):
+    import datetime as _dt
+    with _post_index_lock:
+        data = _load_post_index()
+        meta = data.get(platform, {}).get(account, {}).get(post_id)
+        if meta is None:
+            return
+        # Network/authentication errors never erase an earlier confirmed state.
+        meta['check_error'] = result in ('unknown', 'blocked')
+        meta['attempted_at'] = _dt.datetime.now().isoformat(timespec='seconds')
+        if result in ('ok', 'gone'):
+            has_local = any(_indexed_local_file_exists(file) for file in (meta.get('files') or [meta.get('file', '')]))
+            meta['status'] = 'missing' if result == 'ok' and not has_local else result
+            meta['checked'] = _dt.date.today().isoformat()
+        _save_post_index(data)
+
+
+_archive_checks = ArchiveChecks(CONFIG_DIR / 'archive_checks.json', _check_posts, _save_check_result, _check_command)
+
+
+@app.get('/api/posts/{platform}/{account_id}/check')
 def get_check_status(platform: str, account_id: str):
-    return _check_jobs.get(f"{platform}_{account_id}", {"running": False, "done": 0, "total": 0})
+    return _archive_checks.status(platform, account_id)
 
 
-@app.post("/api/posts/{platform}/{account_id}/check")
+@app.post('/api/posts/{platform}/{account_id}/check')
 def start_ghost_check(platform: str, account_id: str):
-    key = f"{platform}_{account_id}"
-    if _check_jobs.get(key, {}).get("running"):
-        return {"ok": False, "error": "Already checking"}
-    _check_jobs[key] = {"running": True, "done": 0, "total": 0}
-    if platform == "bilibili":
-        target, kwargs = _run_bilibili_remote_list_check_bg, {}
-    elif platform == "douyin":
-        target, kwargs = _run_douyin_remote_list_check_bg, {}
-    else:
-        target, kwargs = _run_ghost_check_bg, {"force": True}
-    threading.Thread(
-        target=target,
-        args=(platform, account_id, key),
-        kwargs=kwargs,
-        daemon=True,
-    ).start()
-    return {"ok": True}
-
-
-def _run_bilibili_remote_list_check_bg(
-    platform: str, account_id: str, job_key: str,
-) -> None:
-    """Verify Bilibili local posts using one account-list enumeration."""
-    cookies = PLATFORMS["bilibili"].get("cookies_file", "")
-    url = f"https://space.bilibili.com/{account_id}/video"
-    state.log_write(
-        f"[remote-list] bilibili/{account_id}: fetching available posts\n"
-    )
-    ids, enumeration_ok = _fetch_bilibili_remote_ids(
-        url, cookies,
-    )
-    # `archive_count` is not a valid denominator for an availability check:
-    # it may include hidden/private/otherwise non-enumerable submissions.
-    # A successful yt-dlp playlist traversal is the authoritative snapshot of
-    # posts that are available remotely right now.
-    complete = enumeration_ok
-    local_total = _apply_remote_list_status(
-        platform, account_id, ids, complete=complete,
-    )
-    _check_jobs[job_key]["total"] = local_total
-    _check_jobs[job_key]["done"] = local_total if complete else 0
-    if complete:
-        state.log_write(
-            f"[remote-list] Compared {local_total} local posts with "
-            f"{len(ids)} currently available Bilibili posts\n"
-        )
-        _download_missing_after_check(platform, account_id)
-    else:
-        state.log_write(
-            f"[remote-list] Bilibili enumeration failed after returning "
-            f"{len(ids)} available posts; positive matches were verified "
-            "and unknown posts remain pending\n"
-        )
-    _check_jobs[job_key]["running"] = False
-
-
-def _run_douyin_remote_list_check_bg(
-    platform: str, account_id: str, job_key: str,
-) -> None:
-    """Verify Douyin local posts from one Edge-captured profile listing."""
-    import asyncio as _aio
-    from helpers.douyin_browser import fetch_user_posts
-    from f2.apps.douyin.filter import UserPostFilter
-    from f2.apps.douyin.utils import format_file_name
-
-    ids: set[str] = set()
-    remote_names: dict[str, str] = {}
-    completed = False
-    state.log_write(
-        f"[remote-list] douyin/{account_id}: fetching available posts "
-        "through Edge\n"
-    )
-
-    def _completion(ok: bool, _seen: int) -> None:
-        nonlocal completed
-        completed = ok
-
-    async def _collect() -> None:
-        cookie_file = PLATFORMS["douyin"].get("cookies_file", "")
-        cookie_header = (
-            _parse_cookies(cookie_file)
-            if cookie_file and Path(cookie_file).is_file() else ""
-        )
-        async for page in fetch_user_posts(
-            account_id,
-            completion_callback=_completion,
-            cookie_header=cookie_header,
-        ):
-            normalized = UserPostFilter({"aweme_list": page})._to_list()
-            for item in normalized:
-                post_id = str(item.get("aweme_id") or "")
-                if not post_id:
-                    continue
-                ids.add(post_id)
-                try:
-                    remote_names[post_id] = format_file_name(
-                        _DOUYIN_NAMING, item,
-                    )
-                except Exception:
-                    pass
-
-    error = None
-    try:
-        _aio.run(_collect())
-    except Exception as exc:
-        error = exc
-        completed = False
-
-    local_total = _apply_remote_list_status(
-        platform,
-        account_id,
-        ids,
-        remote_names,
-        complete=completed,
-    )
-    _check_jobs[job_key]["total"] = local_total
-    _check_jobs[job_key]["done"] = local_total if completed else 0
-    if completed:
-        state.log_write(
-            f"[remote-list] Compared {local_total} local posts with "
-            f"{len(ids)} currently available Douyin posts\n"
-        )
-        _download_missing_after_check(platform, account_id)
-    else:
-        reason = f": {error}" if error else ""
-        state.log_write(
-            f"[remote-list] Douyin enumeration incomplete after returning "
-            f"{len(ids)} posts{reason}; positive matches were verified "
-            "and unknown posts remain pending\n"
-        )
-    _check_jobs[job_key]["running"] = False
-
-
-def _run_ghost_check_bg(
-    platform: str, account_id: str, job_key: str, *, force: bool = False,
-) -> None:
-    import datetime as _dt, subprocess as _sp
-    STALE = 7
-    today = _dt.date.today().isoformat()
-    pcfg  = PLATFORMS.get(platform, {})
-    cookies = pcfg.get("cookies_file", "")
-
-    index     = _load_post_index()
-    all_posts = {k: v for k, v in index.get(platform, {}).get(account_id, {}).items()
-                 if not k.startswith("_")}
-
-    def _needs_check(meta: dict) -> bool:
-        if force:
-            return True
-        s = meta.get("status", "unchecked")
-        if s == "gone":
-            return False
-        if s == "ok":
-            try:
-                return (_dt.date.today() - _dt.date.fromisoformat(meta["checked"])).days >= STALE
-            except Exception:
-                pass
-        return True
-
-    to_check = [(pid, m) for pid, m in all_posts.items() if _needs_check(m)]
-    total = len(to_check)
-    _check_jobs[job_key]["total"] = total
-
-    if not to_check:
-        _check_jobs[job_key]["running"] = False
-        return
-
-    state.log_write(f"[ghost-check] {platform}/{account_id}: {total} posts to check\n")
-
-    def _save_result(post_id: str, status: str) -> None:
-        with _post_index_lock:
-            idx = _load_post_index()
-            acc = idx.setdefault(platform, {}).setdefault(account_id, {})
-            if post_id in acc:
-                # Request failure is not proof of remote deletion.
-                files = acc[post_id].get("files") or [
-                    acc[post_id].get("file", "")
-                ]
-                has_local = any(
-                    _indexed_local_file_exists(file) for file in files if file
-                )
-                if status == "gone" and not has_local:
-                    del acc[post_id]
-                else:
-                    acc[post_id]["status"] = (
-                        "unchecked" if status == "error" and has_local
-                        else "missing" if not has_local
-                        else status
-                    )
-                    acc[post_id]["checked"] = (
-                        "" if status == "error" else today
-                    )
-            _save_post_index(idx)
-        _check_jobs[job_key]["done"] = _check_jobs[job_key].get("done", 0) + 1
-        state.log_write(f"[ghost-check] {post_id}: {status}\n")
-
-    if platform == "xiaohongshu":
-        sys.path.insert(0, str(_HELPERS))
-        import xiaohongshu_user as _xhs_user
-        try:
-            from xhs_cli.client import XhsClient
-            xhs_cookies = _xhs_user.load_netscape_cookies(cookies)
-            with XhsClient(xhs_cookies, request_delay=1.0, max_retries=2) as client:
-                for post_id, _ in to_check:
-                    try:
-                        detail = client.get_note_detail(post_id)
-                        # Feed responses contain `items`; HTML fallback returns
-                        # the note object directly. Either non-empty form means
-                        # the remote post is available.
-                        status = "ok" if detail else "gone"
-                    except Exception:
-                        status = "error"
-                    _save_result(post_id, status)
-        except Exception as exc:
-            state.log_write(f"[ghost-check] Xiaohongshu error: {exc}\n")
-
-    else:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        def _check_one(post_id: str) -> tuple[str, str]:
-            try:
-                if platform == "bilibili":
-                    r = _sp.run(
-                        _yt_dlp_command() + ["--simulate", "--no-warnings",
-                         "--cookies", cookies, f"https://www.bilibili.com/video/{post_id}"],
-                        capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW,
-                    )
-                    if r.returncode == 0:
-                        return post_id, "ok"
-                    out = r.stdout + r.stderr
-                    if any(k in out.lower() for k in ("deleted", "unavailable", "private", "404", "not exist")):
-                        return post_id, "gone"
-                    return post_id, "error"
-
-                elif platform == "x":
-                    url = f"https://x.com/i/status/{post_id}"
-                    r   = _sp.run(
-                        [_GALLERY_DL, "--simulate", "--cookies", cookies, url],
-                        capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW,
-                    )
-                    out = r.stdout + r.stderr
-                    if "[error]" in out.lower() and any(
-                            k in out for k in ("not found", "deleted", "suspended",
-                                               "unavailable", "TweetUnavailable")):
-                        return post_id, "gone"
-                    return post_id, "ok" if r.returncode == 0 else "error"
-            except Exception:
-                pass
-            return post_id, "error"
-
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            futs = {pool.submit(_check_one, pid): pid for pid, _ in to_check}
-            for fut in as_completed(futs):
-                post_id, status = fut.result()
-                _save_result(post_id, status)
-
-    done = _check_jobs[job_key].get("done", 0)
-    state.log_write(f"[ghost-check] Finished: {done}/{total} checked\n")
-    _download_missing_after_check(platform, account_id)
-    _check_jobs[job_key]["running"] = False
-
-
-def _download_missing_after_check(platform: str, account_id: str) -> None:
-    """Automatically download remote-only posts found by a successful check."""
-    index = _load_post_index()
-    account = index.get(platform, {}).get(account_id, {})
-    from src.sync_exclusions import excluded_post_ids
-    excluded = excluded_post_ids(platform)
-    missing_ids = [
-        post_id for post_id, meta in account.items()
-        if not post_id.startswith("_") and meta.get("status") == "missing"
-        and post_id not in excluded
-    ]
-    if not missing_ids:
-        return
-    entry = next(
-        (
-            item for item in state._store.all_entries()
-            if item.platform == platform
-            and item.handle.split("|")[-1] == account_id
-        ),
-        None,
-    )
-    if entry is None:
-        state.log_write(
-            f"[missing] Cannot auto-download {platform}/{account_id}: "
-            "tracked account not found\n"
-        )
-        return
+    if platform not in PLATFORMS:
+        raise HTTPException(400, 'Unsupported platform')
     if state.running:
-        state.log_write(
-            f"[missing] {len(missing_ids)} posts found, but another "
-            "operation is running; leaving them marked Missing\n"
-        )
-        return
-    target = _ensure_entry_download_folder(
-        entry, state._store, state._download_root()
-    )
-    display = entry.handle.split("|")[0]
-    state.log_write(
-        f"[missing] Re-check found {len(missing_ids)} remote-only posts; "
-        "downloading automatically\n"
-    )
-    state.running = True
-    state.stop_flag.clear()
-    state.status = "Downloading missing posts…"
-    _missing_posts_worker(
-        platform, account_id, display, missing_ids, target,
-    )
+        raise HTTPException(409, 'Wait for the active sync or download to finish')
+    try:
+        return {'ok': True, **_archive_checks.start(platform, account_id)}
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
 
 
-# ── Retroactive index scan ────────────────────────────────────────────────────
+@app.delete('/api/posts/{platform}/{account_id}/check')
+def cancel_archive_check(platform: str, account_id: str):
+    return _archive_checks.stop(platform, account_id)
+
 
 def _extract_post_id_and_date(platform: str, f: Path) -> "tuple[str, str] | None":
     """Return (post_id, date_str) from a downloaded file, or None."""
@@ -5139,9 +4975,11 @@ def open_file(path: str):
 
 
 @app.post("/api/downloads/open")
-def open_downloads_folder():
+def open_downloads_folder(retained: bool = False):
     import subprocess as _sp, sys as _sys
     folder = state._download_root()
+    if retained:
+        folder = folder / '未分类'
     folder.mkdir(parents=True, exist_ok=True)
     if _sys.platform == "win32":
         _sp.Popen(["explorer", str(folder)], creationflags=_NO_WINDOW)
@@ -5218,7 +5056,11 @@ async def log_ws(ws: WebSocket):
 # ── SPA catch-all (must be last) ──────────────────────────────────────────────
 
 from viewer.app import app as viewer_app
+from viewer.mobile_admin import router as mobile_router
+app.include_router(mobile_router)
 app.mount("/viewer", viewer_app, name="viewer")
+from src.media_migration import install as install_media_migration
+install_media_migration(app)
 
 
 _UI_DIST = Path(__file__).resolve().parent.parent / "ui" / "dist"

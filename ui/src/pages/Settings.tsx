@@ -7,16 +7,19 @@ import {
 } from "../api";
 import { PlatformChip } from "../components/PlatformChip";
 import { ArchiveRefresh } from "../components/ArchiveRefresh";
+import { MediaMigration } from "../components/MediaMigration";
+import { MobileAccess } from "../components/MobileAccess";
+import { PortraitMirror } from "../components/PortraitMirror";
 import { useLang, type Lang, type Theme } from "../i18n";
 
 const COOKIE_PLATFORMS = ["x", "douyin", "bilibili", "xiaohongshu"] as const;
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex items-center gap-4">
-      <label className="w-52 text-xs text-dim shrink-0">{label}</label>
+    <label className="settings-row">
+      <span className="flex-1 text-sm text-text">{label}</span>
       {children}
-    </div>
+    </label>
   );
 }
 
@@ -53,28 +56,57 @@ export default function Settings({ active }: { active: boolean }) {
   const [dbMsg, setDbMsg]     = useState("");
   const [dbBusy, setDbBusy]   = useState(false);
   const loaded = useRef(false);
+  const [ready, setReady] = useState(false);
+  const [loadingSettings, setLoadingSettings] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [baseline, setBaseline] = useState('');
+  useEffect(() => {
+    const migrated = () => { void getSettings().then(latest => {
+      setCfg(current => ({...current, download_path: latest.download_path}));
+      setBaseline(current => { if(!current)return current; const previous=JSON.parse(current);previous.cfg.download_path=latest.download_path;return JSON.stringify(previous); });
+    }); };
+    window.addEventListener('archiver:media-migrated', migrated);
+    return () => window.removeEventListener('archiver:media-migrated', migrated);
+  }, []);
+  const dirty = ready && JSON.stringify({cfg, cookies}) !== baseline;
 
   const refreshTg = useCallback(() => {
     getTgStatus().then(setTg).catch(() => {});
   }, []);
 
-  useEffect(() => {
-    if (!active || loaded.current) return;
-    loaded.current = true;
-    getSettings().then(settings => {
+  const loadSettings = useCallback(async () => {
+    setLoadingSettings(true); setError('');
+    try {
+      const [settings, pairs] = await Promise.all([getSettings(), Promise.all(
+        COOKIE_PLATFORMS.map(p => getCookies(p).then(r => [p, r.content] as const)))]);
       setCfg(settings);
       setConfigDraft(settings.next_config_dir ?? settings.config_dir ?? "");
-    }).catch(() => {});
-    Promise.all(
-      COOKIE_PLATFORMS.map(p => getCookies(p).then(r => [p, r.content] as const))
-    ).then(pairs => {
-      setCookies(Object.fromEntries(pairs));
-    }).catch(() => {});
+      const values = Object.fromEntries(pairs);
+      setCookies(values); setBaseline(JSON.stringify({cfg: settings, cookies: values}));
+      setReady(true); loaded.current = true;
+    } catch (reason) { setError(String(reason)); }
+    finally { setLoadingSettings(false); }
+  }, []);
+  useEffect(() => {
+    if (!active || loaded.current) return;
+    void loadSettings();
     refreshTg();
-  }, [active, refreshTg]);
+  }, [active, refreshTg, loadSettings]);
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => { if (dirty) { event.preventDefault(); event.returnValue = ''; } };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
 
   const set = <K extends keyof AppSettings>(k: K, v: AppSettings[K]) =>
     setCfg(s => ({ ...s, [k]: v }));
+  const saveImmediate = async <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
+    set(key, value); setError('');
+    try {
+      await saveSettings({[key]: value});
+      setBaseline(current => { const previous = JSON.parse(current); previous.cfg[key] = value; return JSON.stringify(previous); });
+    } catch (reason) { setError(String(reason)); }
+  };
 
   const saveDownloadPath = async (path: string) => {
     setError("");
@@ -82,6 +114,7 @@ export default function Settings({ active }: { active: boolean }) {
       await saveSettings({ download_path: path });
       const latest = await getSettings();
       setCfg(current => ({ ...current, download_path: latest.download_path }));
+      setBaseline(current => { const previous = JSON.parse(current); previous.cfg.download_path = latest.download_path; return JSON.stringify(previous); });
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
     } catch (e: unknown) {
@@ -90,16 +123,19 @@ export default function Settings({ active }: { active: boolean }) {
   };
 
   const handleSave = async () => {
+    if (!ready || saving) return;
+    setSaving(true);
     setError("");
     try {
       await saveSettings(cfg);
       await Promise.all(COOKIE_PLATFORMS.map(p => saveCookies(p, cookies[p] ?? "")));
-      setCfg(await getSettings());
+      const latest = await getSettings();
+      setCfg(latest); setBaseline(JSON.stringify({cfg: latest, cookies}));
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
-    }
+    } finally { setSaving(false); }
   };
 
   useEffect(() => {
@@ -114,9 +150,24 @@ export default function Settings({ active }: { active: boolean }) {
     return () => window.removeEventListener("keydown", saveShortcut);
   }, [active, cfg, cookies]);
 
+  if (!ready) return <div className="p-6 text-text" role="status">{loadingSettings ? t('loading') : <><p role="alert">{error}</p><button className="mt-3 underline" onClick={loadSettings}>{lang === 'zh' ? '重试加载设置' : 'Retry loading settings'}</button></>}</div>;
+
   return (
     <div className="flex flex-col h-full bg-bg overflow-y-auto">
-      <div className="max-w-2xl mx-auto w-full px-6 py-6 space-y-6">
+      <fieldset disabled={saving} className="settings-sheet">
+        <header className="page-toolbar settings-header">
+          <h1>{t('nav.setting')}</h1>
+          <div className="flex items-center gap-3">
+            <span role="status" className="text-xs text-dim">{saving ? t('loading') : dirty ? (lang === 'zh' ? '未保存' : 'Unsaved changes') : saved ? (lang === 'zh' ? '已保存' : 'Settings saved') : ''}</span>
+            <button onClick={handleSave} disabled={saving || !dirty} title="Ctrl+S" className="rounded bg-accent px-3 py-1.5 text-sm text-white disabled:opacity-40">{t('set.save')}</button>
+          </div>
+        </header>
+        {error && <p role="alert" className="mb-4 text-sm text-red-400">{error}</p>}
+        <section className="text-sm text-text">
+          <h2>{lang === 'zh' ? '同步' : 'Sync'}</h2>
+          <label className="settings-row"><span>{lang === 'zh' ? '低资源模式' : 'Low resource sync'}</span><input type="checkbox" checked={!!cfg.low_resource_sync} onChange={event => set('low_resource_sync', event.target.checked)} /></label>
+          <label className="settings-row" title={lang === 'zh' ? '0 为不限速；低资源模式默认 2048 KiB/s' : '0: unlimited; low resource default: 2048 KiB/s'}><span>{lang === 'zh' ? '账号限速 · KiB/s' : 'Account limit · KiB/s'}</span><NumInput value={cfg.bandwidth_kib ?? 0} min={0} max={1048576} onChange={value => set('bandwidth_kib', value)} /></label>
+        </section>
 
         {/* Theme */}
         <section>
@@ -128,8 +179,7 @@ export default function Settings({ active }: { active: boolean }) {
                   key={th}
                   onClick={() => {
                     setTheme(th);
-                    set("viewer_theme", th);
-                    void saveSettings({ viewer_theme: th });
+                    void saveImmediate('viewer_theme', th);
                   }}
                   className={`px-4 py-1.5 rounded text-sm transition-colors ${
                     theme === th
@@ -166,19 +216,20 @@ export default function Settings({ active }: { active: boolean }) {
           </div>
         </section>
 
+        <MobileAccess active={active} />
+        <PortraitMirror active={active} />
         {/* Viewer playback */}
         <section>
           <h2 className="text-sm font-semibold text-text mb-1">Viewer</h2>
           <ArchiveRefresh />
-          <p className="mb-3 text-xs text-dim">Playback preferences used by Browse.</p>
           <div className="overflow-hidden rounded-md border border-border bg-panel">
             <div className="flex min-h-16 items-center gap-5 px-4 py-3">
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-medium text-text">Default volume</div>
-                <div className="mt-0.5 text-xs text-dim">Applied whenever a video starts playing.</div>
               </div>
               <input
                 type="range"
+                aria-label="Default volume"
                 min={0}
                 max={100}
                 value={cfg.viewer_volume ?? 80}
@@ -190,7 +241,6 @@ export default function Settings({ active }: { active: boolean }) {
             <label className="flex min-h-16 cursor-pointer items-center gap-5 border-t border-border px-4 py-3">
               <span className="min-w-0 flex-1">
                 <span className="block text-sm font-medium text-text">Loop videos</span>
-                <span className="mt-0.5 block text-xs text-dim">Replay the current video automatically.</span>
               </span>
               <input
                 type="checkbox"
@@ -205,9 +255,6 @@ export default function Settings({ active }: { active: boolean }) {
         {/* Download location */}
         <section>
           <h2 className="text-sm font-semibold text-text mb-1">Configuration folder</h2>
-          <p className="mb-3 text-xs text-dim">
-            Stores accounts, cookies, archive records, avatars, and Viewer history. Each app copy can use a different folder.
-          </p>
           <div className="rounded-md border border-border bg-panel p-4">
             <div className="flex gap-2">
               <input
@@ -250,18 +297,15 @@ export default function Settings({ active }: { active: boolean }) {
                 {configBusy ? "Applying…" : "Use folder"}
               </button>
             </div>
-            <div className="mt-3 flex items-start gap-2 text-xs text-dim">
+            {cfg.config_restart_required && <div className="mt-3 flex items-start gap-2 text-xs text-dim">
               <span className="mt-0.5 text-accent">●</span>
               <span>Currently using <span className="break-all font-mono text-text">{cfg.config_dir || "—"}</span></span>
-            </div>
+            </div>}
             {cfg.config_restart_required && (
               <div className="mt-3 rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
                 The new folder will be used after you fully quit Archiver from the tray and reopen it. Existing data is not moved automatically.
               </div>
             )}
-            <p className="mt-3 text-[11px] leading-relaxed text-dim">
-              For simultaneous daily and development use, choose separate folders to avoid both instances writing the same database.
-            </p>
           </div>
         </section>
 
@@ -301,6 +345,7 @@ export default function Settings({ active }: { active: boolean }) {
           </div>
         </section>
 
+        <MediaMigration />
         {/* Download options */}
         <section>
           <h2 className="text-sm font-semibold text-text mb-3">{t("set.dl_options")}</h2>
@@ -348,7 +393,6 @@ export default function Settings({ active }: { active: boolean }) {
         {/* Cookies */}
         <section>
           <h2 className="text-sm font-semibold text-text mb-1">{t("set.cookies")}</h2>
-          <p className="text-xs text-dim mb-3">{t("set.cookies_hint")}</p>
           <div className="space-y-2">
             {COOKIE_PLATFORMS.map(p => {
               const meta = PLATFORM_META[p];
@@ -393,28 +437,9 @@ export default function Settings({ active }: { active: boolean }) {
           </div>
         </section>
 
-        {/* Save */}
-        {error && (
-          <div className="px-3 py-2 rounded bg-red-900/40 border border-red-700/50 text-red-300 text-xs">
-            {error}
-          </div>
-        )}
-        <div className="flex items-center gap-3">
-          <button
-            onClick={handleSave}
-            title="Save settings (Ctrl+S)"
-            className="px-5 py-2 rounded text-sm font-medium bg-accent text-white
-                       hover:opacity-90 transition-opacity"
-          >
-            {t("set.save")}
-          </button>
-          {saved && <span className="text-xs text-green-400">{t("set.saved")}</span>}
-        </div>
-
         {/* Telegram bot */}
         <section>
           <h2 className="text-sm font-semibold text-text mb-1">{t("set.tg_bot")}</h2>
-          <p className="text-xs text-dim mb-3">{t("set.tg_hint")}</p>
           <div className="bg-panel border border-border rounded-md p-4 space-y-4">
             {/* Status */}
             <Field label={t("set.tg_status")}>
@@ -522,7 +547,7 @@ export default function Settings({ active }: { active: boolean }) {
           </div>
         </section>
 
-      </div>
+      </fieldset>
     </div>
   );
 }

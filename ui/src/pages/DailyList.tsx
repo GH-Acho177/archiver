@@ -28,37 +28,51 @@ export default function DailyList({ active, running, compact = false }: { active
     if (!active) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let requestId = 0;
     setError('');
     const load = (force = false) => {
+      const currentRequest = ++requestId;
       getDailyCalendar(month, force).then(value => {
-        if (cancelled) return;
+        if (cancelled || currentRequest !== requestId) return;
         setData(value);
+        setError('');
         if (value.refreshing) timer = setTimeout(() => load(), 1500);
       }).catch(reason => { if (!cancelled) setError(String(reason)); });
     };
+    const viewed = (event: MessageEvent) => {
+      const payload = event.data;
+      if (payload?.type !== 'archiver:post-viewed'
+          || typeof payload.day !== 'string'
+          || !payload.day.startsWith(`${month}-`)) return;
+      load();
+    };
+    window.addEventListener('message', viewed);
     load();
-    return () => { cancelled = true; clearTimeout(timer); };
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      window.removeEventListener('message', viewed);
+    };
   }, [active, month, refresh, running]);
   const days = data?.month === month ? data.days : null;
-  const counts = days?.[day] ?? { total: 0, unseen: 0 };
   const [year, monthNumber] = month.split('-').map(Number);
   const first = new Date(year, monthNumber - 1, 1);
   const padding = (first.getDay() + 6) % 7;
   const length = new Date(year, monthNumber, 0).getDate();
   const moveMonth = (offset: number) => setDay(dateKey(new Date(year, monthNumber - 1 + offset, 1)));
-  const play = (unseen: boolean) => window.dispatchEvent(new CustomEvent('archiver:open-viewer', {
-    detail: `daily:${day}:${unseen ? 'unseen' : 'all'}`,
+  const play = (targetDay: string, unseen = false) => window.dispatchEvent(new CustomEvent('archiver:open-viewer', {
+    // The nonce forces a fresh daily playback session even when the same
+    // date is double-clicked while it is already open.
+    detail: `daily:${targetDay}:${unseen ? 'unseen' : 'all'}:${Date.now()}`,
   }));
-  const smallButton = 'rounded-lg border border-border px-3 py-2 text-sm text-text hover:bg-hover';
+  const smallButton = 'rounded px-2 py-1 text-sm text-dim hover:bg-hover hover:text-text';
   return <section className={`${compact ? 'daily-compact' : 'flex-1 overflow-auto p-6'}`}>
-    <div className="flex items-center justify-between gap-4">
-      <h2 className="text-lg font-semibold text-text" title={`${t('daily.hint')} ${t('daily.unknown_hint')}`}>{t('daily.title')}</h2>
-    </div>
-    <div className="daily-layout mt-6 grid lg:grid-cols-[minmax(0,1fr)_260px]">
+    {!compact && <h2 className="text-lg font-semibold text-text">{t('daily.title')}</h2>}
+    <div className="daily-layout">
       <div className="daily-calendar p-4 sm:p-5">
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div><h3 className="text-lg font-semibold text-text">{first.toLocaleDateString(locale, { month: 'long', year: 'numeric' })}</h3>
-            <p className="mt-1 text-xs text-dim" aria-live="polite">{days ? t('daily.month_count').replace('{count}', String(Object.values(days).reduce((sum, item) => sum + item.unseen, 0))) : t('loading')}</p></div>
+            <span className="sr-only" aria-live="polite">{days ? t('daily.month_count').replace('{count}', String(Object.values(days).reduce((sum, item) => sum + item.unseen, 0))) : t('loading')}</span></div>
           <div className="flex gap-2">
             <button className={smallButton} onClick={() => setDay(relativeDay())}>{t('daily.today')}</button>
             <button className={smallButton} aria-label={t('daily.prev_month')} onClick={() => moveMonth(-1)}>‹</button>
@@ -76,7 +90,10 @@ export default function DailyList({ active, running, compact = false }: { active
             const today = key === relativeDay();
             return <button key={cell} aria-pressed={chosen} aria-current={today ? 'date' : undefined}
               aria-label={`${key}: ${t('daily.unseen_badge').replace('{count}', String(count?.unseen ?? 0))}`}
-              onClick={() => setDay(key)} className={`relative flex min-h-20 flex-col items-center justify-center gap-2 rounded-xl border transition-colors ${chosen ? 'border-accent bg-accent/15 text-text' : 'border-transparent text-text hover:bg-hover'}`}>
+              title={t('daily.open_hint')}
+              onClick={() => setDay(key)} onDoubleClick={() => { setDay(key); play(key); }}
+              onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); setDay(key); play(key); } }}
+              className={`relative flex min-h-20 flex-col items-center justify-center gap-2 rounded-xl border transition-colors ${chosen ? 'border-accent bg-accent/15 text-text' : 'border-transparent text-text hover:bg-hover'}`}>
               <span className={`text-xl font-semibold leading-none tabular-nums ${today ? 'text-accent' : ''}`}>{number}</span>
               <span className="flex min-h-5 items-center justify-center">
                 {!!count?.unseen && <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[10px] font-medium leading-4 text-accent">
@@ -87,11 +104,7 @@ export default function DailyList({ active, running, compact = false }: { active
           })}
         </div>
       </div>
-      <aside className="daily-selection flex flex-col p-5">
-        {error && <p role="alert" className="mb-3 text-sm text-red-400">{error}</p>}
-        <button disabled={!days || !!error || !counts.total} onClick={() => play(false)} className="rounded-lg bg-accent px-4 py-3 text-sm text-white disabled:opacity-40">{t('daily.play_all')}</button>
-        <button disabled={!days || !!error || !counts.unseen} onClick={() => play(true)} className="mt-2 rounded-lg border border-border px-4 py-3 text-sm text-text hover:bg-hover disabled:opacity-40">{t('daily.play_unseen')}</button>
-      </aside>
+      {error && <p role="alert" className="px-5 pb-4 text-sm text-red-400">{error} <button className="underline" onClick={() => setRefresh(v => v + 1)}>{lang === 'zh' ? '重试' : 'Retry'}</button></p>}
     </div>
   </section>;
 }

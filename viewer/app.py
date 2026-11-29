@@ -7,6 +7,7 @@ import mimetypes
 import random
 import re
 import sqlite3
+import shutil
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
@@ -38,6 +39,7 @@ MEDIA_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
 }
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".flv", ".m4v"}
+DELETION_BATCH_SIZE = 128
 ROLE_SUFFIX = re.compile(r"_(?:video|image_\d+|live_\d+)$", re.I)
 LEADING_META = re.compile(
     r"^(?:\d{4}-\d{2}-\d{2}_)?(?:BV[0-9A-Za-z]+|\d{10,20}|[0-9a-f]{24})_?",
@@ -82,9 +84,15 @@ class ViewerIndex:
         # A failed/interrupted refresh must leave the previous cache intact.
         try:
             with self.lock:
-                data = {'version': 1, 'root': str(_download_root()),
-                        'posts': self.posts,
-                        'media': {token: str(path) for token, path in self.media.items()}}
+                # The published posts/media containers are replaced atomically
+                # by _rebuild. Keep only the references under the lock; copying
+                # a large media map must not block feed/calendar readers.
+                posts = self.posts
+                media = self.media
+                root = str(_download_root())
+            data = {'version': 1, 'root': root,
+                    'posts': posts,
+                    'media': {token: str(path) for token, path in media.items()}}
             temporary = CACHE_FILE.with_suffix('.tmp')
             temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
             temporary.replace(CACHE_FILE)
@@ -142,6 +150,21 @@ class ViewerIndex:
         post_by_key: dict[tuple[str, str, str], dict] = {}
         media_map: dict[str, Path] = {}
         represented: set[Path] = set()
+        with db_lock, closing(_connect()) as connection:
+            retained = {row['post_key']: json.loads(row['snapshot_json']) for row in
+                        connection.execute('SELECT * FROM retained_posts')}
+        for key, snapshot in retained.items():
+            paths = _valid_media_paths([
+                target if Path(target).is_file() else source
+                for source, target in zip(snapshot['sources'], snapshot['files'])
+            ])
+            if not paths:
+                continue
+            post = _make_post(snapshot['platform'], snapshot['account_id'], snapshot['post_id'], paths,
+                              date=snapshot.get('date', ''), account={'name': snapshot.get('account', '')}, creators={})
+            post['retained'] = True
+            posts.append(post)
+            represented.update(path.resolve() for path in paths)
         folder_accounts = {
             (platform, _safe_folder(str(meta.get("name") or ""))): account_id
             for (platform, account_id), meta in accounts.items()
@@ -155,6 +178,8 @@ class ViewerIndex:
                     continue
                 account = accounts.get((platform, account_id), {})
                 for post_id, meta in post_map.items():
+                    if f'{platform}:{account_id}:{post_id}' in retained:
+                        continue
                     if str(post_id).startswith("_") or not isinstance(meta, dict):
                         continue
                     paths = meta.get("files") or [meta.get("file", "")]
@@ -216,6 +241,8 @@ class ViewerIndex:
 
 index = ViewerIndex()
 db_lock = threading.RLock()
+_state_snapshot_lock = threading.Lock()
+_state_snapshot: dict[str, dict] = {}
 _deletion_worker_started = False
 _deletion_process_lock = threading.Lock()
 
@@ -354,6 +381,7 @@ def _connect() -> sqlite3.Connection:
     connection = sqlite3.connect(DB_FILE, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute('CREATE TABLE IF NOT EXISTS retained_posts (post_key TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL)')
     connection.execute("""
         CREATE TABLE IF NOT EXISTS post_state (
             post_key TEXT PRIMARY KEY,
@@ -379,6 +407,10 @@ def _connect() -> sqlite3.Connection:
     columns = {
         row[1] for row in connection.execute("PRAGMA table_info(post_state)")
     }
+    deletion_columns = {row[1] for row in connection.execute('PRAGMA table_info(deletion_queue)')}
+    if 'history_hidden' not in deletion_columns:
+        connection.execute('ALTER TABLE deletion_queue ADD COLUMN history_hidden INTEGER NOT NULL DEFAULT 0')
+        connection.commit()
     if "last_seen" not in columns:
         connection.execute("ALTER TABLE post_state ADD COLUMN last_seen TEXT")
         connection.commit()
@@ -388,11 +420,44 @@ def _connect() -> sqlite3.Connection:
 def _states() -> dict[str, dict]:
     # Load the compact state table rather than passing every archive key into
     # an IN clause; large libraries easily exceed SQLite's parameter limit.
-    with db_lock, closing(_connect()) as connection:
-        rows = connection.execute(
-            "SELECT post_key, reaction, saved, viewed, last_seen FROM post_state",
-        ).fetchall()
-    return {row["post_key"]: dict(row) for row in rows}
+    if not db_lock.acquire(timeout=0.1):
+        with _state_snapshot_lock:
+            return {key: dict(value) for key, value in _state_snapshot.items()}
+    try:
+        with closing(_connect()) as connection:
+            rows = connection.execute(
+                "SELECT post_key, reaction, saved, viewed, last_seen FROM post_state",
+            ).fetchall()
+        result = {row["post_key"]: dict(row) for row in rows}
+    except sqlite3.OperationalError:
+        with _state_snapshot_lock:
+            return {key: dict(value) for key, value in _state_snapshot.items()}
+    finally:
+        db_lock.release()
+    with _state_snapshot_lock:
+        _state_snapshot.clear()
+        _state_snapshot.update(result)
+    return result
+
+
+def _remember_disliked(post_keys: set[str]) -> None:
+    """Publish account-deletion reactions for reads that use the DB fallback."""
+    if not post_keys:
+        return
+    with _state_snapshot_lock:
+        for key in post_keys:
+            state = dict(_state_snapshot.get(key, {}))
+            state["post_key"] = key
+            state["reaction"] = "dislike"
+            _state_snapshot[key] = state
+
+
+def _remember_state(key: str, *, reaction, saved: int, viewed: int, last_seen) -> None:
+    with _state_snapshot_lock:
+        _state_snapshot[key] = {
+            "post_key": key, "reaction": reaction, "saved": saved,
+            "viewed": viewed, "last_seen": last_seen,
+        }
 
 
 class StateUpdate(BaseModel):
@@ -428,6 +493,13 @@ def _start_deletion_worker() -> None:
     threading.Thread(target=_deletion_worker, name="viewer-delete-queue", daemon=True).start()
 
 
+def _schedule_index_refresh() -> None:
+    """Refresh the viewer index without making deletion requests wait for a scan."""
+    refresh = getattr(index, "refresh_background", None)
+    if callable(refresh):
+        refresh(force=True)
+
+
 def _deletion_worker() -> None:
     while True:
         try:
@@ -437,7 +509,7 @@ def _deletion_worker() -> None:
         threading.Event().wait(2.0)
 
 
-def _process_due_deletions(force: bool = False) -> None:
+def _process_due_deletions(force: bool = False, post_keys: set[str] | None = None, progress=None) -> None:
     with _deletion_process_lock:
         now = datetime.now(timezone.utc).isoformat()
         with db_lock, closing(_connect()) as connection:
@@ -450,15 +522,25 @@ def _process_due_deletions(force: bool = False) -> None:
                     "SELECT post_key, paths_json FROM deletion_queue "
                     "WHERE status='pending' AND delete_after<=?", (now,),
                 ).fetchall()
-            for row in due:
-                connection.execute(
-                    "UPDATE deletion_queue SET status='deleting' "
-                    "WHERE post_key=? AND status='pending'", (row["post_key"],),
-                )
-            connection.commit()
+            if post_keys is not None:
+                due = [row for row in due if row['post_key'] in post_keys]
+        marked = []
+        # Mark work in small transactions. A large account should not keep
+        # the database write lock while every queued post is transitioned.
+        for start in range(0, len(due), DELETION_BATCH_SIZE):
+            batch = due[start:start + DELETION_BATCH_SIZE]
+            with db_lock, closing(_connect()) as connection:
+                for row in batch:
+                    cursor = connection.execute(
+                        "UPDATE deletion_queue SET status='deleting' "
+                        "WHERE post_key=? AND status='pending'", (row["post_key"],),
+                    )
+                    if cursor.rowcount:
+                        marked.append(row)
+                connection.commit()
         changed = False
         root = _download_root().resolve()
-        for row in due:
+        for done, row in enumerate(marked, 1):
             errors: list[str] = []
             for value in json.loads(row["paths_json"]):
                 try:
@@ -477,8 +559,15 @@ def _process_due_deletions(force: bool = False) -> None:
                     ("error" if errors else "deleted", "\n".join(errors) or None, row["post_key"]),
                 )
                 connection.commit()
+            if progress:
+                progress(done, len(due))
         if changed:
-            index.rebuild()
+            # Deleting an account can remove a large number of media files.
+            # Rebuilding the complete archive index inline here monopolizes
+            # the worker while browse requests compete for the same process.
+            # The post_state/deletion rows already hide the removed posts, so
+            # refresh the index asynchronously after the filesystem work.
+            _schedule_index_refresh()
 
 
 def flush_pending_deletions() -> None:
@@ -519,10 +608,12 @@ def _daily_posts(day: str):
     except ValueError:
         raise HTTPException(400, "Date must be YYYY-MM-DD")
     states = _states()
-    with index.lock:
-        posts = [post for post in index.posts
-                 if post.get('published_date') == day
-                 and states.get(post['key'], {}).get('reaction') != 'dislike']
+    # ViewerIndex publishes complete list objects with an atomic assignment.
+    # Read the current reference directly so a background refresh cannot make
+    # a daily request wait for a large archive swap.
+    posts = [post for post in index.posts
+             if post.get('published_date') == day
+             and states.get(post['key'], {}).get('reaction') != 'dislike']
     return posts, states
 
 
@@ -544,29 +635,27 @@ def daily_calendar(month: str, refresh: bool = False):
     refreshing = index.refresh_background(force=refresh)
     states = _states()
     days = {}
-    with index.lock:
-        for post in index.posts:
-            day = post.get('published_date', '')
-            state = states.get(post['key'], {})
-            if not day.startswith(month + '-') or state.get('reaction') == 'dislike':
-                continue
-            counts = days.setdefault(day, {'total': 0, 'unseen': 0})
-            counts['total'] += 1
-            counts['unseen'] += int(not state.get('viewed'))
+    for post in index.posts:
+        day = post.get('published_date', '')
+        state = states.get(post['key'], {})
+        if not day.startswith(month + '-') or state.get('reaction') == 'dislike':
+            continue
+        counts = days.setdefault(day, {'total': 0, 'unseen': 0})
+        counts['total'] += 1
+        counts['unseen'] += int(not state.get('viewed'))
     return {'month': month, 'days': days, 'refreshing': refreshing}
 
 
 @app.get("/api/feed")
 def feed(filter: str = "all", platform: str = "all", account_id: str = "",
          seed: str = "viewer", order: str = "random",
-         runs: str = "", day: str = "",
+         runs: str = "", day: str = "", q: str = '',
          offset: int = 0, limit: int = 16):
     limit = min(max(limit, 1), 100)
     offset = max(offset, 0)
-    with index.lock:
-        posts = list(index.posts)
-        if not posts and getattr(index, '_refreshing', False):
-            return {'items': [], 'total': 0, 'refreshing': True}
+    posts = index.posts
+    if not posts and getattr(index, '_refreshing', False):
+        return {'items': [], 'total': 0, 'refreshing': True}
     states = _states()
     if day:
         posts, states = _daily_posts(day)
@@ -585,8 +674,15 @@ def feed(filter: str = "all", platform: str = "all", account_id: str = "",
             {**by_key[key], "state": states.get(key, {})}
             for key in selected if key in by_key]}
     playlist_tokens = _history_playlist_tokens(runs)
+    hidden_deleted = set()
+    if filter == 'disliked':
+        with db_lock, closing(_connect()) as connection:
+            hidden_deleted = {row[0] for row in connection.execute(
+                "SELECT post_key FROM deletion_queue WHERE status='deleted' AND history_hidden=1")}
     result = []
     for post in posts:
+        if post['key'] in hidden_deleted:
+            continue
         state = states.get(post["key"], {})
         if playlist_tokens is not None and not any(
             media["token"] in playlist_tokens for media in post["media"]
@@ -601,6 +697,10 @@ def feed(filter: str = "all", platform: str = "all", account_id: str = "",
         if filter == "liked" and state.get("reaction") != "like":
             continue
         if filter == "saved" and not state.get("saved"):
+            continue
+        if filter == 'retained' and not post.get('retained'):
+            continue
+        if q and q.casefold() not in ' '.join(str(post.get(field, '')) for field in ('account', 'account_id', 'title')).casefold():
             continue
         if filter == "disliked" and state.get("reaction") != "dislike":
             continue
@@ -618,7 +718,7 @@ def feed(filter: str = "all", platform: str = "all", account_id: str = "",
         with db_lock, closing(_connect()) as connection:
             deleted = connection.execute(
                 "SELECT snapshot_json, status, completed_at FROM deletion_queue "
-                "WHERE status IN ('deleted', 'error') ORDER BY created_at DESC"
+                "WHERE status IN ('deleted', 'error') AND (history_hidden=0 OR status='error') ORDER BY created_at DESC"
             ).fetchall()
         for row in deleted:
             snapshot = json.loads(row["snapshot_json"])
@@ -769,6 +869,102 @@ def _queue_post_deletion(post: dict) -> str:
     return delete_after.isoformat()
 
 
+def queue_account_deletions(platform: str, account_id: str, progress=None) -> int:
+    """Delete one account via durable jobs without synchronously scanning the archive."""
+    root = _download_root().resolve()
+    rows = []
+    deadline = datetime.now(timezone.utc).isoformat()
+    with index.lock:
+        posts = [post for post in index.posts if post['platform'] == platform and post['account_id'] == account_id]
+        media = dict(index.media)
+    # Validate the entire account before moving or queuing any files.
+    for post in posts:
+        for item in post['media']:
+            path = media.get(item['token'])
+            if path is not None and (path.resolve() == root or not path.resolve().is_relative_to(root)):
+                raise ValueError('Account media is outside the configured archive; nothing was queued.')
+    with db_lock, closing(_connect()) as connection:
+        protected = {row['post_key'] for row in connection.execute(
+            "SELECT post_key FROM post_state WHERE reaction='like' OR saved=1")}
+        retained_keys = {row['post_key'] for row in connection.execute('SELECT post_key FROM retained_posts')}
+    # Filesystem operations must not hold the lock used by browsing requests.
+    for post in posts:
+        if post['key'] in protected or post['key'] in retained_keys:
+            with _deletion_process_lock:
+                _retain_account_post(post, media, root)
+            continue
+        paths = []
+        for item in post['media']:
+            path = media.get(item['token'])
+            if path is None:
+                continue
+            path = path.resolve()
+            if path == root or not path.is_relative_to(root):
+                raise ValueError('Account media is outside the configured archive; nothing was queued.')
+            paths.append(str(path))
+        rows.append((post['key'], json.dumps(post, ensure_ascii=False), json.dumps(paths), deadline))
+    # Keep the process lock across batches so the periodic deletion worker
+    # cannot consume a partially queued account, while releasing db_lock
+    # between batches so calendar/feed reads can proceed.
+    with _deletion_process_lock:
+        for start in range(0, len(rows), DELETION_BATCH_SIZE):
+            batch = rows[start:start + DELETION_BATCH_SIZE]
+            with db_lock, closing(_connect()) as connection:
+                connection.executemany("""
+                    INSERT INTO deletion_queue(post_key, snapshot_json, paths_json, delete_after, status)
+                    VALUES (?, ?, ?, ?, 'pending')
+                    ON CONFLICT(post_key) DO UPDATE SET snapshot_json=excluded.snapshot_json,
+                      paths_json=excluded.paths_json, delete_after=excluded.delete_after,
+                      status='pending', error=NULL, completed_at=NULL
+                """, batch)
+                connection.executemany("""
+                    INSERT INTO post_state(post_key, reaction) VALUES (?, 'dislike')
+                    ON CONFLICT(post_key) DO UPDATE SET reaction='dislike', updated_at=CURRENT_TIMESTAMP
+                """, [(row[0],) for row in batch])
+                connection.commit()
+    keys = {row[0] for row in rows}
+    _remember_disliked(keys)
+    if progress:
+        progress(0, len(keys))
+    _process_due_deletions(post_keys=keys, progress=progress)
+    if not rows:
+        index.refresh_background(force=True)
+    with db_lock, closing(_connect()) as connection:
+        failures = [row for row in connection.execute(
+            "SELECT post_key FROM deletion_queue WHERE status='error'"
+        ) if row['post_key'] in keys]
+    if failures:
+        raise OSError('Some account files could not be deleted. See Browse → Deleted for details; retry after releasing locked files.')
+    return len(rows)
+
+
+def _retain_account_post(post: dict, media: dict, root: Path) -> None:
+    """Persist the destination before moving, so interrupted moves can resume."""
+    destination = root / '未分类' / _token(post['key'])
+    destination.mkdir(parents=True, exist_ok=True)
+    with db_lock, closing(_connect()) as connection:
+        row = connection.execute('SELECT snapshot_json FROM retained_posts WHERE post_key=?', (post['key'],)).fetchone()
+        snapshot = json.loads(row['snapshot_json']) if row else {
+            **{key: value for key, value in post.items() if key not in ('media', 'state')},
+            'files': [str(destination / f"{number}_{media[item['token']].name}")
+                      for number, item in enumerate(post['media']) if item['token'] in media],
+            'sources': [str(media[item['token']]) for item in post['media'] if item['token'] in media],
+        }
+        connection.execute('INSERT OR REPLACE INTO retained_posts VALUES (?, ?)',
+                           (post['key'], json.dumps(snapshot, ensure_ascii=False)))
+        connection.execute("UPDATE deletion_queue SET status='cancelled' WHERE post_key=? AND status IN ('pending','error')", (post['key'],))
+        connection.commit()
+    for source, target in zip(snapshot['sources'], snapshot['files']):
+        source, target = Path(source).resolve(), Path(target).resolve()
+        if not source.is_relative_to(root) or not target.is_relative_to(root):
+            raise ValueError('Retained media is outside the archive.')
+        if target.is_file():
+            continue
+        if not source.is_file():
+            raise FileNotFoundError(f'Cannot preserve missing media: {source}')
+        shutil.move(str(source), str(target))
+
+
 def _cancel_post_deletion(post_key: str) -> bool:
     with db_lock, closing(_connect()) as connection:
         cursor = connection.execute(
@@ -810,6 +1006,8 @@ def update_state(update: StateUpdate):
               updated_at=CURRENT_TIMESTAMP
         """, (update.key, reaction, saved, viewed, last_seen))
         connection.commit()
+    _remember_state(update.key, reaction=reaction, saved=saved,
+                    viewed=viewed, last_seen=last_seen)
     deletion = None
     if "reaction" in update.model_fields_set:
         if reaction == "dislike":
@@ -834,10 +1032,23 @@ def deletion_queue():
     } for row in rows]}
 
 
+@app.post('/api/deletion-history/clear')
+def clear_deletion_history():
+    # Retain durable tombstones: sync exclusions depend on these records.
+    # Never clear pending deletions, undo opportunities, or errors.
+    with db_lock, closing(_connect()) as connection:
+        cursor = connection.execute(
+            "UPDATE deletion_queue SET history_hidden=1 WHERE status='deleted' AND history_hidden=0")
+        cleared = cursor.rowcount
+        connection.commit()
+    with index.lock:
+        index.sequences.clear()
+    return {'cleared': cleared}
+
+
 @app.get("/api/stats")
 def stats():
-    with index.lock:
-        total = len(index.posts)
+    total = len(index.posts)
     with db_lock, closing(_connect()) as connection:
         row = connection.execute("""
             SELECT COUNT(*) AS touched,
@@ -857,10 +1068,9 @@ def related_accounts(platform: str, account_id: str):
         return {"group": "", "accounts": []}
     creator_id = str(current["creator_id"])
     counts: dict[tuple[str, str], int] = {}
-    with index.lock:
-        for post in index.posts:
-            key = (post["platform"], post["account_id"])
-            counts[key] = counts.get(key, 0) + 1
+    for post in index.posts:
+        key = (post["platform"], post["account_id"])
+        counts[key] = counts.get(key, 0) + 1
     related = []
     for (other_platform, other_id), meta in accounts.items():
         if (other_platform, other_id) == (platform, account_id):
@@ -883,11 +1093,10 @@ def accounts_list():
     creators, accounts = _account_metadata()
     counts: dict[tuple[str, str], int] = {}
     names: dict[tuple[str, str], str] = {}
-    with index.lock:
-        for post in index.posts:
-            key = (post["platform"], post["account_id"])
-            counts[key] = counts.get(key, 0) + 1
-            names[key] = post["account"]
+    for post in index.posts:
+        key = (post["platform"], post["account_id"])
+        counts[key] = counts.get(key, 0) + 1
+        names[key] = post["account"]
     result = []
     for platform, account_id in set(accounts) | set(counts):
         meta = accounts.get((platform, account_id), {})
@@ -957,4 +1166,12 @@ def avatar(platform: str, account_id: str):
     return Response(svg, media_type="image/svg+xml")
 
 
-app.mount("/", StaticFiles(directory=STATIC, html=True), name="viewer")
+class ViewerStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if path in ('', '.', 'index.html') or path.endswith(('.js', '.css', '.html')):
+            response.headers['Cache-Control'] = 'no-store'
+        return response
+
+
+app.mount("/", ViewerStaticFiles(directory=STATIC, html=True), name="viewer")

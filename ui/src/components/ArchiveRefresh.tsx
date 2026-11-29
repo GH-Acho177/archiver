@@ -25,9 +25,9 @@ export function ArchiveRefresh() {
       if (mounted.current) { setBusy(false); setError(String(reason)); }
     }
   };
-  return <div className="mt-4 border-t border-border pt-4">
+  return <div className="mb-3">
     <div className="flex items-center justify-between gap-4">
-      <div><h3 className="text-sm text-text">{t('set.archive_refresh')}</h3><p className="mt-1 text-xs text-dim">{t('set.archive_hint')}</p></div>
+      <h3 className="text-sm text-text">{t('set.archive_refresh')}</h3>
       <button disabled={busy} onClick={() => { setBusy(true); setMessage(''); setError(''); void refresh(true); }} className="shrink-0 rounded border border-border px-3 py-2 text-xs text-text hover:bg-hover disabled:opacity-50">{busy ? t('daily.updating') : t('refresh')}</button>
     </div>
     {message && <p role="status" className="mt-2 text-xs text-accent">{message}</p>}

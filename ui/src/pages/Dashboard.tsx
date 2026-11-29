@@ -1,5 +1,5 @@
-﻿import { useEffect, useRef, useState, useCallback } from "react";
-import { getStatus, getLogs, startSync, stopSync, startMaintenance, downloadUrl, getSettings, saveSettings, getHistory, getAccounts, openDownloadsFolder, openFile, openPostInViewer, redownloadFile, avatarUrl, fetchAvatar, type Status, type HistoryEntry, type HistoryUser, type AccountsData } from "../api";
+import { useEffect, useRef, useState, useCallback } from "react";
+import { getStatus, getLogs, startSync, stopSync, startMaintenance, downloadUrl, getSettings, saveSettings, getHistory, getAccounts, openDownloadsFolder, openFile, openPostInViewer, redownloadFile, avatarUrl, type Status, type HistoryEntry, type HistoryUser, type AccountsData } from "../api";
 import { PlatformChip } from "../components/PlatformChip";
 import { ContextMenu } from "../components/ContextMenu";
 import { useLang } from "../i18n";
@@ -29,7 +29,6 @@ function DownloadModal({ onClose }: { onClose: () => void }) {
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
       <div className="bg-panel border border-border rounded-lg w-96 p-5 shadow-xl">
         <h2 className="font-semibold text-text mb-1">{t("dl.title")}</h2>
-        <p className="text-xs text-dim mb-4">{t("dl.hint")}</p>
         <input
           autoFocus
           value={url}
@@ -321,21 +320,14 @@ function StartMaintenanceModal({ onClose, onStart }: {
 
 function HistoryAvatar({ platform, handle }: { platform: string; handle?: string }) {
   const [ok, setOk]         = useState(true);
-  const [ready, setReady]   = useState(false);
   const accId = handle ? (handle.includes("|") ? handle.split("|").pop()! : handle) : null;
 
-  useEffect(() => {
-    if (!accId) return;
-    fetchAvatar(platform, accId)
-      .catch(() => {})
-      .finally(() => setReady(true));
-  }, [platform, accId]);
 
   if (!accId || !ok) return <PlatformChip platform={platform} />;
-  if (!ready) return <PlatformChip platform={platform} />;
   return (
     <img
       src={avatarUrl(platform, accId)}
+      loading="lazy"
       alt=""
       onError={() => setOk(false)}
       className="w-5 h-5 rounded-full shrink-0 object-cover bg-panel"
@@ -401,7 +393,7 @@ function RunCard({ entry, selected, onSelect }: {
   onSelect: (selected: boolean) => void;
 }) {
   const { t } = useLang();
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
   const total = entry.users.reduce((s, u) => s + u.count, 0);
   return (
     <div className="border border-border rounded-md overflow-hidden mb-3">
@@ -448,7 +440,7 @@ function RunCard({ entry, selected, onSelect }: {
 }
 
 export default function Dashboard({ active }: { active: boolean }) {
-  const { t } = useLang();
+  const { t, lang } = useLang();
   const [status, setStatus]     = useState<Status>(DEFAULT_STATUS);
   const [mode, setMode]         = useState<"update" | "full">("update");
   const [fromDays, setFromDays] = useState(0);
@@ -468,6 +460,7 @@ export default function Dashboard({ active }: { active: boolean }) {
   const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
   const [selectedHistoryRuns, setSelectedHistoryRuns] = useState<Set<string>>(new Set());
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyLimit, setHistoryLimit] = useState(20);
   const [countdown, setCountdown]           = useState("");
   const [showCompletedProgress, setShowCompletedProgress] = useState(false);
   const [errorTooltip, setErrorTooltip] = useState<{
@@ -509,6 +502,7 @@ export default function Dashboard({ active }: { active: boolean }) {
   useEffect(() => {
     let mounted = true;
     const tick = async () => {
+      if (document.hidden) return;
       try {
         const s = await getStatus();
         if (mounted) {
@@ -525,13 +519,15 @@ export default function Dashboard({ active }: { active: boolean }) {
       } catch { /* server not ready yet */ }
     };
     tick();
-    const id = setInterval(tick, 750);
+    const id = setInterval(tick, active ? 1000 : 10000);
     return () => { mounted = false; clearInterval(id); };
-  }, []);
+  }, [active]);
 
+  const logCursor = useRef(0);
   useEffect(() => {
+    if (!active) return;
     let mounted = true;
-    let last = 0;
+    let last = logCursor.current;
     const consume = (text: string, accountKey: string | null) => {
         const bufferKey = accountKey ?? "";
         const buffered = (logBuffersRef.current.get(bufferKey) ?? "") + text;
@@ -546,17 +542,19 @@ export default function Dashboard({ active }: { active: boolean }) {
         }
     };
     const poll = async () => {
+      if (document.hidden) return;
       try {
         const result = await getLogs(last);
         if (!mounted) return;
         for (const event of result.events) consume(event.text, event.account_key);
         last = result.last;
+        logCursor.current = last;
       } catch { /* retry on the next interval */ }
     };
     void poll();
     const id = setInterval(poll, 500);
     return () => { mounted = false; clearInterval(id); };
-  }, []);
+  }, [active]);
 
   useEffect(() => {
     const el = logRef.current;
@@ -615,8 +613,8 @@ export default function Dashboard({ active }: { active: boolean }) {
 
   const loadHistory = useCallback(() => {
     setHistoryLoading(true);
-    getHistory(200).then(setHistoryEntries).catch(() => {}).finally(() => setHistoryLoading(false));
-  }, []);
+    getHistory(historyLimit).then(setHistoryEntries).catch(() => {}).finally(() => setHistoryLoading(false));
+  }, [historyLimit]);
 
   useEffect(() => {
     if (activeTab === "history") loadHistory();
@@ -684,14 +682,12 @@ export default function Dashboard({ active }: { active: boolean }) {
     <div className="flex flex-col h-full bg-bg overflow-hidden">
       {/* ── Status strip ─────────────────────────────────── */}
       <div className="flex items-center gap-6 px-5 py-3 border-b border-border text-sm text-dim shrink-0">
+        <h1 className="text-lg font-semibold text-text">{t('nav.sync')}</h1>
         <span className="flex items-center gap-2">
           <span className={`w-2 h-2 rounded-full ${status.running ? "bg-green-400" : "bg-dim"}`} />
           <span className={status.running ? "text-text font-medium" : "text-dim"}>{status.status}</span>
         </span>
-        <span>{t("dash.last_sync")} <span className="text-text">{status.last_sync}</span></span>
-        <span>{t("dash.tracking")} <span className="text-text">{status.tracking}</span></span>
-        <span>{t("dash.total")} <span className="text-text">{status.total_downloads.toLocaleString()}</span></span>
-        <span className="ml-auto text-dim text-xs">v{status.version}</span>
+        <span className="ml-auto text-xs" title={t('dash.last_sync')}>{status.last_sync}</span>
       </div>
 
       {/* ── Controls row 1: actions ──────────────────────── */}
@@ -780,7 +776,7 @@ export default function Dashboard({ active }: { active: boolean }) {
               className="w-14 px-2 py-1 rounded bg-bg border border-border text-text text-xs
                          focus:outline-none focus:border-accent"
             />
-            {t("dash.days")} <span className="text-dim">{t("dash.days_hint")}</span>
+            {t("dash.days")}
           </label>
         )}
 
@@ -1011,7 +1007,9 @@ export default function Dashboard({ active }: { active: boolean }) {
                       <div className="flex items-center justify-between mt-2 text-[10px] text-dim">
                         <span>{t(`dash.progress_state_${item.state}`)}</span>
                         <span className="font-mono">
-                          {active && item.done != null && item.total
+                          {item.operation === 'sync' && item.done != null
+                            ? `${item.done} / ${item.total ?? '?'}${item.percent != null ? ` · ${item.percent.toFixed(1)}%` : ''}`
+                            : active && item.done != null && item.total
                             ? `${item.done} / ${Math.max(item.done, item.total)} · ${item.percent?.toFixed(1) ?? "?"}%`
                             : item.percent != null
                               ? `${item.percent.toFixed(1)}%`
@@ -1082,7 +1080,7 @@ export default function Dashboard({ active }: { active: boolean }) {
       {activeTab === 'daily' && <DailyList active={active} running={status.running} />}
       {activeTab === "history" && (
         <div className="flex-1 overflow-y-auto px-4 py-4">
-          {historyLoading ? (
+          {historyLoading && historyEntries.length === 0 ? (
             <p className="text-dim text-sm text-center mt-12">{t("loading")}</p>
           ) : historyEntries.length === 0 ? (
             <p className="text-dim text-sm text-center mt-12">{t("dash.hist_empty")}</p>
@@ -1102,6 +1100,7 @@ export default function Dashboard({ active }: { active: boolean }) {
                 />
               ))
           )}
+          {historyEntries.length >= historyLimit && <button disabled={historyLoading} onClick={() => setHistoryLimit(value => value + 20)} className="rounded border border-border px-3 py-2 text-sm text-dim hover:bg-hover disabled:opacity-50">{historyLoading ? t('loading') : lang === 'zh' ? '加载更多' : 'Load more'}</button>}
         </div>
       )}
 

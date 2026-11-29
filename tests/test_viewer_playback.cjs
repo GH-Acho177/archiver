@@ -8,6 +8,7 @@ const video = { play() { plays++; return Promise.resolve(); } };
 const other = { pause() { pauses++; } };
 const card = {};
 const context = vm.createContext({ autoplayEnabled: false, playbackSuspended: false,
+  viewerActive: true,
   activeCard: card, currentVideo: () => video,
   document: { hidden: false, querySelectorAll: () => [video, other] } });
 vm.runInContext(helper, context);

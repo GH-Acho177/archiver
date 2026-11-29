@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" type="image/png" href="Archiver_Viewer.png">
   <title>Archiver Viewer</title>
-  <link rel="stylesheet" href="style.css?v=18">
+  <link rel="stylesheet" href="theme.css?v=20261120">
+  <link rel="stylesheet" href="style.css?v=20261122">
 </head>
 <body>
   <header class="titlebar">
@@ -17,17 +18,21 @@
   <div class="shell">
     <div class="content">
       <nav class="browse-actions" id="browseActions" aria-label="Browse views">
-        <button class="nav-item active" data-filter="all"><span>▦</span>Home</button>
-        <button class="nav-item" data-filter="liked"><span>♥</span>Liked</button>
-        <button class="nav-item" data-filter="saved"><span>★</span>Saved</button>
-        <button class="nav-item" data-filter="disliked"><span>−</span>Deleted</button>
+        <button class="nav-item active" data-filter="all">Home</button>
+        <button class="nav-item" data-filter="liked">Liked</button>
+        <button class="nav-item" data-filter="saved">Saved</button>
+        <button class="nav-item" data-filter="disliked" id="deletedNav">Deleted</button>
         <span class="browse-actions-divider" aria-hidden="true"></span>
-        <button class="nav-item" id="accountsNav"><span>◎</span>Accounts</button>
+        <button class="nav-item" id="viewerHelp" aria-label="Help (?)" title="Help (?)">?</button>
       </nav>
+      <nav id="deletedViews" aria-label="Deleted views"><button class="nav-item" data-filter="retained">Preserved posts</button></nav>
       <section class="account-page-bar hidden" id="accountPageBar">
         <button class="back-button" id="accountBack" title="Back to feed">←</button>
         <img class="account-page-avatar" id="accountPageAvatar" alt="">
         <div><strong id="accountPageName"></strong><small id="accountPageMeta"></small></div>
+        <button class="account-delete-button" id="deleteAccount">Untrack account</button>
+        <details class="account-maintenance"><summary aria-label="Account actions">⋯</summary><button id="checkArchive">Check archive</button></details>
+        <button class="clear-deleted-button" id="clearDeleted">Clear deleted history</button>
         <div class="account-filter-tabs">
           <button class="account-filter-tab active" data-account-filter="all">All</button>
           <button class="account-filter-tab" data-account-filter="liked">♥ Liked</button>
@@ -35,20 +40,11 @@
         </div>
         <div class="account-view-tabs">
           <button class="account-view-tab active" data-account-view="grid">Grid</button>
-          <button class="account-view-tab" data-account-view="newest">Newest play</button>
-          <button class="account-view-tab" data-account-view="random">Random play</button>
+          <button class="account-view-tab" data-account-view="newest">Newest</button>
+          <button class="account-view-tab" data-account-view="random">Random</button>
         </div>
       </section>
       <main class="feed" id="feed" aria-live="polite"></main>
-      <main class="accounts-page hidden" id="accountsPage">
-        <div class="accounts-wrap">
-          <header class="accounts-header">
-            <div><h1>Accounts</h1><p id="accountsMeta">Browse accounts in your archive.</p></div>
-            <input id="accountsSearch" type="search" placeholder="Search accounts or groups…" autocomplete="off">
-          </header>
-          <div class="accounts-grid" id="accountsGrid"></div>
-        </div>
-      </main>
     </div>
     <aside class="related-accounts hidden" id="relatedAccounts">
       <div class="related-heading" id="relatedHeading">Same group</div>
@@ -64,6 +60,7 @@
         <button class="media-arrow media-prev hidden" data-action="previous-media" title="Previous media">‹</button>
         <button class="media-arrow media-next hidden" data-action="next-media" title="Next media">›</button>
         <div class="media-pagination"><span class="media-count"></span><div class="media-dots"></div></div>
+        <button class="stage-rotate hidden" data-action="rotate" title="Rotate video 90° to landscape" aria-label="Rotate video 90° to landscape" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 7.5A7 7 0 1 1 5.2 16M7 7.5V3.8M7 7.5h3.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
         <button class="stage-fullscreen" data-action="fullscreen" title="Toggle monitor fullscreen (F)">⛶</button>
         <div class="video-progress hidden"><div class="video-progress-fill"></div></div>
         <div class="media-error hidden">This local file cannot be played.</div>
@@ -93,6 +90,7 @@
   </template>
 
   <div class="toast" id="toast"></div>
-  <script src="app.js?v=18" defer></script>
+  <script src="app.js?v=20261122" defer></script>
+  <script src="ux.js?v=20261120" defer></script>
 </body>
 </html>

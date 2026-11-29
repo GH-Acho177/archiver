@@ -1,0 +1,20 @@
+/* Shared by the desktop shell and viewer. Values are RGB channels. */
+:root, [data-theme="dark"] {
+  --bg: 24 24 26; --panel: 29 29 32; --hover: 40 40 44;
+  --border: 54 54 59; --text: 234 234 237; --dim: 153 153 163;
+  --accent: 112 139 220; --stage: 17 17 19; --log-bg: 21 21 23;
+  --scrollbar-thumb: #49494e; --scrollbar-hover: #65656d;
+  color-scheme: dark;
+}
+[data-theme="light"] {
+  --bg: 255 255 255; --panel: 248 248 249; --hover: 239 239 242;
+  --border: 226 226 231; --text: 34 34 39; --dim: 113 113 123;
+  --accent: 65 99 187; --stage: 245 245 247; --log-bg: 250 250 251;
+  --scrollbar-thumb: #c9c9cf; --scrollbar-hover: #ababB4;
+  color-scheme: light;
+}
+:root, [data-theme] {
+  --color-bg: var(--bg); --color-panel: var(--panel); --color-hover: var(--hover);
+  --color-border: var(--border); --color-text: var(--text); --color-dim: var(--dim);
+  --color-accent: var(--accent); --color-log-bg: var(--log-bg);
+}

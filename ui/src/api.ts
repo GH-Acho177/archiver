@@ -73,6 +73,8 @@ export interface ViewerAccount {
 }
 
 export interface AppSettings {
+  low_resource_sync?: boolean;
+  bandwidth_kib?: number;
   config_dir?:          string;
   next_config_dir?:     string;
   config_restart_required?: boolean;
@@ -92,7 +94,13 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    throw new Error(body || res.statusText);
+    let message = body || res.statusText;
+    try {
+      const detail = JSON.parse(body).detail;
+      if (typeof detail === 'string') message = detail;
+      else if (Array.isArray(detail)) message = detail.map(item => `${item.loc?.slice(1).join('.') || ''}: ${item.msg}`).join('\n');
+    } catch { /* A plain-text server error is already readable. */ }
+    throw new Error(message);
   }
   if (res.status === 204) return undefined as T;
   return res.json();
@@ -140,6 +148,8 @@ export const addEntryFromLink = (url: string) =>
     "/api/accounts/add_link", json({ url }));
 export const removeEntry  = (id: string) =>
   request<void>(`/api/accounts/entries/${id}`, { method: "DELETE" });
+export const deleteArchivedAccount = (platform: string, account_id: string) =>
+  request<void>('/api/accounts/delete-local', json({ platform, account_id }));
 export const clearEntryArchive = (id: string) =>
   request<{ ok: boolean; cleared: boolean }>(
     `/api/accounts/entries/${id}/archive`, { method: "DELETE" });
@@ -187,6 +197,14 @@ export const browseFolder = () =>
 // History
 export const getDailyCalendar = (month: string, refresh = false) =>
   request<{ month: string; days: Record<string, { total: number; unseen: number }>; refreshing: boolean }>(`/viewer/api/daily/calendar?month=${encodeURIComponent(month)}&refresh=${refresh}`);
+
+export interface MobileAccessStatus {
+  enabled: boolean; url: string; qr: string; pin: string;
+  expires_in: number; devices: number; addresses: string[];
+}
+export const getMobileAccess = () => request<MobileAccessStatus>('/api/mobile/status');
+export const mobileAccessAction = (action: 'enable' | 'disable' | 'revoke' | 'pairing-code', address = '') =>
+  request<MobileAccessStatus>(`/api/mobile/${action}`, json({ address }));
 export const getDailyList = (day: string) =>
   request<{ day: string; total: number; unseen: number }>(`/viewer/api/daily?day=${encodeURIComponent(day)}`);
 export const getHistory = (limit = 100) =>
@@ -219,12 +237,18 @@ export interface PostEntry {
   status:   "ok" | "gone" | "unchecked" | "missing" | "error";
   checked:  string;
   expected_name?: string;
+  check_error?: boolean;
 }
 
 export interface CheckStatus {
   running: boolean;
   done:    number;
   total:   number;
+  status?: string;
+  reason?: string;
+  remaining?: number;
+  retry_at?: number;
+  last_checked?: number;
 }
 
 // Post index scan
@@ -240,6 +264,8 @@ export const startCheck     = (platform: string, accountId: string) =>
     `/api/posts/${platform}/${encodeURIComponent(accountId)}/check`, { method: "POST" });
 export const getCheckStatus = (platform: string, accountId: string) =>
   request<CheckStatus>(`/api/posts/${platform}/${encodeURIComponent(accountId)}/check`);
+export const cancelCheck = (platform: string, accountId: string) =>
+  request<CheckStatus>(`/api/posts/${platform}/${encodeURIComponent(accountId)}/check`, { method: 'DELETE' });
 export const downloadMissing = (platform: string, accountId: string, postIds: string[]) =>
   request<{ ok: boolean }>("/api/posts/download-missing", json({
     platform, account_id: accountId, post_ids: postIds,

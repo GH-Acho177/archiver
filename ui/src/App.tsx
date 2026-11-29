@@ -7,6 +7,8 @@ import DailyList from './pages/DailyList';
 import { getStatus, startSync } from './api';
 import { LangProvider, useLang } from './i18n';
 import { TitleBar } from './components/TitleBar';
+import { AccountDeletionStatus } from './components/AccountDeletionStatus';
+import { IconButton } from './components/IconButton';
 
 type Page = 'dashboard' | 'accounts' | 'viewer' | 'settings';
 function Icon({ name }: { name: Page | 'panel' }) {
@@ -15,11 +17,31 @@ function Icon({ name }: { name: Page | 'panel' }) {
 }
 
 function AppShell() {
-  const { t } = useLang();
+  const { t, lang } = useLang();
   const [page, setPage] = useState<Page>('viewer');
   const [viewerTarget, setViewerTarget] = useState('');
+  const [viewerRequest, setViewerRequest] = useState(0);
+  const [viewerOrigin, setViewerOrigin] = useState<Page | null>(null);
   const [returnPage, setReturnPage] = useState<Page | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  const [cursorIdle, setCursorIdle] = useState(false);
+  useEffect(() => {
+    if (!fullscreen) { setCursorIdle(false); return; }
+    let timer: ReturnType<typeof setTimeout>;
+    let position = '';
+    const wake = () => { setCursorIdle(false); clearTimeout(timer); timer = setTimeout(() => setCursorIdle(true), 2000); };
+    const move = (event: PointerEvent) => {
+      const next = `${event.screenX}:${event.screenY}`;
+      if (next !== position) { position = next; wake(); }
+    };
+    const receive = (event: MessageEvent) => {
+      const frame = document.querySelector('iframe');
+      if (event.source === frame?.contentWindow && event.data?.type === 'archiver:pointer-activity') wake();
+    };
+    wake(); document.addEventListener('pointermove', move, true); document.addEventListener('pointerdown', wake, true);
+    window.addEventListener('message', receive);
+    return () => { clearTimeout(timer); document.removeEventListener('pointermove', move, true); document.removeEventListener('pointerdown', wake, true); window.removeEventListener('message', receive); };
+  }, [fullscreen]);
   const [panelOpen, setPanelOpen] = useState(true);
   const [running, setRunning] = useState(false);
   const [showQuickSync, setShowQuickSync] = useState(false);
@@ -33,18 +55,25 @@ function AppShell() {
     finally { setStarting(false); }
   };
   const navigate = (next: Page) => {
-    if (next === 'viewer') setViewerTarget('');
+    // Account details are a destination opened from Accounts, not Browse's root.
+    if (next === 'viewer' && viewerTarget && !/^(daily|history|file):/.test(viewerTarget)) {
+      setViewerTarget('');
+      setViewerOrigin(null);
+      setViewerRequest(value => value + 1);
+    }
     setReturnPage(null); setPage(next);
   };
   useEffect(() => {
     let cancelled = false;
-    const poll = () => getStatus().then(status => { if (!cancelled) setRunning(status.running); }).catch(() => {});
+    const poll = () => { if (!document.hidden) void getStatus().then(status => { if (!cancelled) setRunning(status.running); }).catch(() => {}); };
     poll(); const timer = setInterval(poll, 5000);
     return () => { cancelled = true; clearInterval(timer); };
   }, []);
   useEffect(() => {
     const open = (event: Event) => {
       setReturnPage(page === 'viewer' ? null : page);
+      setViewerOrigin(page === 'viewer' ? null : page);
+      setViewerRequest(value => value + 1);
       setViewerTarget(String((event as CustomEvent<string>).detail || ''));
       setPage('viewer');
     };
@@ -53,6 +82,16 @@ function AppShell() {
     window.addEventListener('archiver:viewer-fullscreen-layout', full);
     return () => { window.removeEventListener('archiver:open-viewer', open); window.removeEventListener('archiver:viewer-fullscreen-layout', full); };
   }, [page]);
+  useEffect(() => {
+    const back = (event: MessageEvent) => {
+      const iframe = document.querySelector('iframe');
+      if (!iframe || event.source !== iframe.contentWindow || event.origin !== new URL(iframe.src).origin) return;
+      const destination = returnPage ?? viewerOrigin;
+      if (event.data?.type === 'archiver:back' && destination) { setPage(destination); setReturnPage(null); }
+    };
+    window.addEventListener('message', back);
+    return () => window.removeEventListener('message', back);
+  }, [returnPage, viewerOrigin]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (fullscreen) return;
@@ -69,19 +108,21 @@ function AppShell() {
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
   }, [fullscreen, returnPage]);
-  const nav = [{ id: 'viewer' as Page, label: t('nav.browse'), shortcut: 2 }, { id: 'accounts' as Page, label: t('nav.account'), shortcut: 3 }, { id: 'settings' as Page, label: t('nav.setting'), shortcut: 4 }];
-  return <div className={`studio-shell ${fullscreen ? 'studio-fullscreen' : ''}`}>
+  const nav = [{ id: 'viewer' as Page, label: t('nav.browse'), shortcut: 2 }, { id: 'accounts' as Page, label: lang === 'zh' ? '账号' : 'Accounts', shortcut: 3 }, { id: 'dashboard' as Page, label: t('nav.sync'), shortcut: 1 }, { id: 'settings' as Page, label: t('nav.setting'), shortcut: 4 }];
+  const navPage = page === 'viewer' && viewerOrigin === 'accounts' && viewerTarget
+    && !/^(daily|history|file):/.test(viewerTarget) ? 'accounts' : page;
+  return <div className={`studio-shell ${fullscreen ? 'studio-fullscreen' : ''} ${cursorIdle ? 'cursor-idle' : ''}`}>
     {!fullscreen && <><TitleBar /><header className="studio-header">
-      <nav className="studio-nav" aria-label={t('studio.navigation')}>{nav.map(item => <button key={item.id} aria-current={page === item.id ? 'page' : undefined} onClick={() => navigate(item.id)} title={`${item.label} (Ctrl+${item.shortcut})`}><Icon name={item.id} /><span>{item.label}</span></button>)}</nav>
-      <div className="studio-sync-group" role="group" aria-label={t('nav.sync')}>
+      <nav className="studio-nav" aria-label={t('studio.navigation')}>{nav.map(item => <button key={item.id} aria-current={navPage === item.id ? 'page' : undefined} onClick={() => navigate(item.id)} title={`${item.label} (Ctrl+${item.shortcut})`}><Icon name={item.id} /><span>{item.label}</span></button>)}</nav>
+      {page === 'viewer' && returnPage && <IconButton label={lang === 'zh' ? '返回' : 'Back'} onClick={() => { setPage(returnPage); setReturnPage(null); }}>←</IconButton>}
+      {page !== 'dashboard' && <div role="group" aria-label={t('nav.sync')}>
         <button className="studio-sync-now" disabled={running || starting} onClick={() => { setSyncError(''); setShowQuickSync(true); }}><Icon name="dashboard" /><span>{running ? t('studio.syncing') : starting ? t('loading') : t('studio.sync_now')}</span></button>
-        <button className="studio-sync-link" aria-current={page === 'dashboard' ? 'page' : undefined} onClick={() => navigate('dashboard')} title={`${t('studio.sync_page')} (Ctrl+1)`}><span>{t('studio.sync_page')}</span></button>
-      </div>
-      <button className="studio-panel-toggle" aria-expanded={panelOpen} title={t('studio.panel')} aria-label={t('studio.panel')} onClick={() => setPanelOpen(value => !value)}><Icon name="panel" /></button>
+      </div>}
+      <IconButton label={t('studio.panel')} className="studio-panel-toggle" aria-expanded={panelOpen} onClick={() => setPanelOpen(value => !value)}><Icon name="panel" /></IconButton>
     </header></>}
     <div className="studio-workspace">
       <main className="studio-canvas">
-        <div className={`studio-page ${page === 'viewer' ? '' : 'hidden'}`}><Viewer active={page === 'viewer'} target={viewerTarget} /></div>
+        <div className="studio-page" aria-hidden={page !== 'viewer'} style={{visibility: page === 'viewer' ? 'visible' : 'hidden', pointerEvents: page === 'viewer' ? 'auto' : 'none'}}><Viewer active={page === 'viewer'} target={viewerTarget} request={viewerRequest} origin={viewerOrigin} fullscreen={fullscreen} /></div>
         <div className={`studio-page ${page === 'dashboard' ? '' : 'hidden'}`}><Dashboard active={page === 'dashboard'} /></div>
         <div className={`studio-page ${page === 'accounts' ? '' : 'hidden'}`}><Accounts active={page === 'accounts'} /></div>
         <div className={`studio-page ${page === 'settings' ? '' : 'hidden'}`}><Settings active={page === 'settings'} /></div>
@@ -91,6 +132,7 @@ function AppShell() {
       </aside>}
     </div>
     {syncError && <div role="alert" className="fixed right-4 top-28 z-50 max-w-sm rounded border border-red-400/40 bg-panel p-3 text-sm text-red-400">{syncError}<button className="ml-3 underline" onClick={() => setSyncError('')}>{t('close')}</button></div>}
+    <AccountDeletionStatus hidden={fullscreen} />
     {showQuickSync && <StartSyncModal mode="update" fromDays={0} onClose={() => setShowQuickSync(false)} onStart={quickSync} />}
   </div>;
 }
